@@ -1,14 +1,15 @@
 --[[=========================================================
-  DinoLife Hub v4.1 | Dinosaur Life | place 75541741887441
+  DinoLife Hub v4.2 | Dinosaur Life | place 75541741887441
   COMPLETE build -> replace the whole file with this.
 
-  v4.1 Fix:
-   - Fixes "Touch is not a valid member of Enum.UserInputType"
-     in isPress() with safe Enum check so tapping DL opens the
-     menu reliably.
+  v4.2 Fix:
+   - Fixes isPress() Enum lookup cleanly so DL opens reliably.
+   - Detects both GREEN timing color AND shrinking ring size /
+     target alignment on the Pounce/Latch QTE, then taps the
+     "Tap" button or its screen coordinates reliably.
 =========================================================]]
 
-local VERSION = "4.1"
+local VERSION = "4.2"
 
 local Players = game:GetService("Players")
 local RS = game:GetService("RunService")
@@ -61,7 +62,6 @@ for k, v in pairs(DEFAULTS) do
 end
 local setters = {}
 
--- Kill Aura attack modes: 1 = M1 only, 2 = Special only, 3 = M1+Special
 local KA_MODES = { "M1", "Special", "M1+Special" }
 local KAWhitelist = {}
 
@@ -272,7 +272,8 @@ local AG = {
 	cache = {}, cacheT = -100, lastMsg = 0, presses = 0,
 	since = nil, who = nil, attackerUntil = 0, lastDeep = -100,
 	latchedUntil = 0, latchedWho = nil, ragdoll = false, lastTap = 0,
-	wasGreen = false,
+	wasGreen = false, ringSizeHist = {}, greenReady = false, ringReady = false,
+	tapPos = nil,
 }
 
 ---------------- GUI roots ----------------
@@ -657,7 +658,6 @@ local function killAuraTick()
 	local mode = Cfg.KAMode or 3
 	local fired = 0
 
-	-- M1 (normal attack)
 	if mode == 1 or mode == 3 then
 		if Cfg.KAButton then
 			local b = findAttackButton()
@@ -673,7 +673,6 @@ local function killAuraTick()
 		end
 	end
 
-	-- Special (pounce / pin)
 	if mode == 2 or mode == 3 then
 		local sp = findRemote(REM_ATTACK_SPECIAL)
 		if sp and sp.Parent then
@@ -696,17 +695,33 @@ local function killAuraTick()
 	kaStatus("KA: " .. best.name .. " (" .. math.floor(bestD) .. "m) mode=" .. KA_MODES[mode] .. " fired=" .. fired)
 end
 
----------------- anti grab & green-window QTE escape ----------------
+---------------- anti grab & shrinking/green QTE escape ----------------
 local function isGreenColor(col)
 	if typeof(col) ~= "Color3" then return false end
-	return (col.G > 0.55) and (col.G > col.R + 0.18) and (col.G > col.B + 0.18)
+	return (col.G > 0.52) and (col.G > col.R + 0.15) and (col.G > col.B + 0.15)
+end
+
+local function hasGreenGradient(obj)
+	local grad = obj:FindFirstChildWhichIsA("UIGradient", true)
+	if grad and grad.Color then
+		for _, kp in ipairs(grad.Color.Keypoints) do
+			if isGreenColor(kp.Value) then return true end
+		end
+	end
+	return false
 end
 
 local function inspectEscapeQTE()
 	local buttons = {}
 	local greenReady = false
+	local ringReady = false
+	local tapCenter = nil
 	local pg = LP:FindFirstChild("PlayerGui")
-	if not pg then return buttons, false end
+	if not pg then return buttons, false, false, nil end
+
+	local cam = workspace.CurrentCamera
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	local now = os.clock()
 
 	for _, sg in ipairs(pg:GetChildren()) do
 		if sg:IsA("ScreenGui") and sg ~= gui and sg.Enabled and not SKIP_GUIS[sg.Name] and sg.Name:sub(1, 6) ~= "Topbar" then
@@ -716,41 +731,79 @@ local function inspectEscapeQTE()
 				or scr:find("Pin", 1, true) ~= nil
 				or scr:find("Grab", 1, true) ~= nil
 
-			treeWalk(sg, 500, 8, function(d)
+			treeWalk(sg, 550, 9, function(d)
 				if not visibleChain(d) then return end
 
 				if d:IsA("GuiObject") then
 					local sz = d.AbsoluteSize
-					local nearTap = (sz.X > 12 and sz.X < 420 and sz.Y > 12 and sz.Y < 420)
-					if nearTap and (isEscapeGui or d.AbsolutePosition.Y > 220) then
+					local pos = d.AbsolutePosition
+					local cx = pos.X + sz.X * 0.5
+					local cy = pos.Y + sz.Y * 0.5
+					local nearBottomCenter = (math.abs(cx - vp.X * 0.5) < vp.X * 0.25) and (cy > vp.Y * 0.45)
+
+					if (isEscapeGui or nearBottomCenter) and sz.X > 10 and sz.X < 450 and sz.Y > 10 and sz.Y < 450 then
 						local col
 						if d:IsA("ImageLabel") or d:IsA("ImageButton") then
 							col = d.ImageColor3
 						end
-						if not col or not isGreenColor(col) then
-							if d:IsA("GuiObject") and d.BackgroundTransparency < 0.95 then
-								col = d.BackgroundColor3
-							end
+						if (not col or not isGreenColor(col)) and d.BackgroundTransparency < 0.95 then
+							col = d.BackgroundColor3
 						end
-						if isGreenColor(col) then
+						if isGreenColor(col) or hasGreenGradient(d) then
 							greenReady = true
+						end
+
+						-- Track shrinking ring / circle size
+						local diag = math.sqrt(sz.X * sz.X + sz.Y * sz.Y)
+						if diag > 18 and diag < 420 then
+							local hist = AG.ringSizeHist[d]
+							if not hist then
+								hist = { lastD = diag, lastT = now, shrinking = false, minD = diag }
+								AG.ringSizeHist[d] = hist
+							else
+								if diag < hist.lastD - 1.5 then
+									hist.shrinking = true
+									hist.minD = math.min(hist.minD, diag)
+								elseif diag > hist.lastD + 8 then
+									-- Ring reset/expanded for next check
+									hist.shrinking = false
+									hist.minD = diag
+								end
+								hist.lastD = diag
+								hist.lastT = now
+							end
+
+							-- When a shrinking ring reaches close to target inner circle size
+							if hist.shrinking and diag <= 65 then
+								ringReady = true
+							end
 						end
 					end
 				end
 
+				local txt = ""
+				if d:IsA("TextButton") or d:IsA("TextLabel") then
+					txt = tostring(d.Text or "")
+				end
+				if txt == "" and d:IsA("GuiObject") then
+					local tl = d:FindFirstChildWhichIsA("TextLabel", true)
+					if tl then txt = tostring(tl.Text or "") end
+				end
+
+				local txtLow = txt:lower():gsub("^%s+", ""):gsub("%s+$", "")
+				local isTapWord = (txtLow == "tap") or (txtLow:sub(1, 7) == "tap to ")
+
+				if isTapWord and d:IsA("GuiObject") and d.AbsoluteSize.X > 4 and d.AbsoluteSize.Y > 4 then
+					local p = d.AbsolutePosition + d.AbsoluteSize * 0.5
+					local yOff = (sg.IgnoreGuiInset == false) and GuiService:GetGuiInset().Y or 0
+					tapCenter = Vector2.new(p.X, p.Y + yOff)
+				end
+
 				if d:IsA("GuiButton") and d.AbsoluteSize.X > 4 and d.AbsoluteSize.Y > 4 then
-					local txt = ""
-					if d:IsA("TextButton") then txt = d.Text end
-					if txt == "" then
-						local tl = d:FindFirstChildWhichIsA("TextLabel", true)
-						if tl then txt = tl.Text end
-					end
 					local par, gp = d.Parent, d.Parent and d.Parent.Parent
 					local hay = norm(sg.Name) .. " " .. norm(d.Name) .. " " .. norm(txt) .. " "
 						.. norm(par and par.Name) .. " " .. norm(gp and gp.Name)
-					local txtLow = tostring(txt or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
-					local isTapBtn = (txtLow == "tap") or (txtLow:sub(1, 7) == "tap to ")
-					if isEscapeGui or isTapBtn or matchAny(hay, GRAB_WORDS) then
+					if isEscapeGui or isTapWord or matchAny(hay, GRAB_WORDS) then
 						buttons[#buttons + 1] = {
 							btn = d, name = d.Name, text = txt, screen = sg.Name, hay = hay
 						}
@@ -760,12 +813,14 @@ local function inspectEscapeQTE()
 		end
 	end
 
-	return buttons, greenReady
-end
+	-- Cleanup stale ring history
+	for obj, h in pairs(AG.ringSizeHist) do
+		if now - h.lastT > 2 then
+			AG.ringSizeHist[obj] = nil
+		end
+	end
 
-local function findEscapeButtons()
-	local btns = inspectEscapeQTE()
-	return btns
+	return buttons, greenReady, ringReady, tapCenter
 end
 
 local function grabState()
@@ -779,8 +834,8 @@ local function grabState()
 	if AG.ragdoll then
 		return true, tostring(AG.latchedWho or "pounced")
 	end
-	local escBtns, greenReady = inspectEscapeQTE()
-	if #escBtns > 0 or greenReady then
+	local escBtns, greenReady, ringReady, tapCenter = inspectEscapeQTE()
+	if #escBtns > 0 or greenReady or ringReady or tapCenter ~= nil then
 		return true, tostring(AG.latchedWho or "escape QTE")
 	end
 	return false, nil
@@ -871,6 +926,7 @@ local function antiGrabTick()
 		AG.since = nil
 		AG.latchedWho = nil
 		AG.wasGreen = false
+		AG.ringSizeHist = {}
 		releaseLatchRemote()
 		restoreMovement(true)
 		task.delay(0.15, function() restoreMovement(true) end)
@@ -887,7 +943,7 @@ local function antiGrabTick()
 	if not AG.since then
 		AG.since = os.clock()
 		AG.who = who
-		Status.set("POUNCED/GRABBED by " .. tostring(who) .. " - waiting for GREEN timing...")
+		Status.set("POUNCED/GRABBED by " .. tostring(who) .. " - watching QTE ring...")
 	end
 
 	if os.clock() - AG.lastDeep > 0.35 then
@@ -897,15 +953,17 @@ local function antiGrabTick()
 		restoreMovement(false)
 	end
 
-	if os.clock() - AG.cacheT > 0.12 then
+	if os.clock() - AG.cacheT > 0.08 then
 		AG.cacheT = os.clock()
-		local btns, greenReady = inspectEscapeQTE()
+		local btns, greenReady, ringReady, tapCenter = inspectEscapeQTE()
 		AG.cache = btns
 		AG.greenReady = greenReady
+		AG.ringReady = ringReady
+		if tapCenter then AG.tapPos = tapCenter end
 	end
 
-	local canPress = AG.greenReady and (not AG.wasGreen or (os.clock() - AG.lastTap > 0.28))
-	AG.wasGreen = AG.greenReady
+	local hitWindow = AG.greenReady or AG.ringReady
+	local canPress = hitWindow and (os.clock() - AG.lastTap > 0.25)
 
 	if canPress then
 		AG.lastTap = os.clock()
@@ -920,16 +978,21 @@ local function antiGrabTick()
 			end
 		end
 		if not pressed and VIM then
-			local cam = workspace.CurrentCamera
-			local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
-			if vimClickAt(vp.X * 0.5, vp.Y * 0.78, true) then
+			local pt = AG.tapPos
+			if not pt then
+				local cam = workspace.CurrentCamera
+				local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+				pt = Vector2.new(vp.X * 0.5, vp.Y * 0.88)
+			end
+			if vimClickAt(pt.X, pt.Y, true) then
 				AG.presses = AG.presses + 1
 			end
 		end
-		Status.set("AntiGrab: GREEN HIT! (" .. AG.presses .. " hits)")
-	elseif os.clock() - AG.lastMsg > 2 then
+		Status.set("AntiGrab: TIMING HIT! (" .. AG.presses .. " hits)")
+	elseif os.clock() - AG.lastMsg > 1.8 then
 		AG.lastMsg = os.clock()
-		Status.set("AntiGrab: watching shrinking ring (" .. (AG.greenReady and "GREEN" or "red/shrinking") .. ") from " .. tostring(who))
+		local stateLabel = AG.greenReady and "GREEN" or (AG.ringReady and "RING-READY" or "shrinking...")
+		Status.set("AntiGrab: " .. stateLabel .. " from " .. tostring(who))
 	end
 end
 
@@ -1834,10 +1897,7 @@ end
 local function isPress(i)
 	if not i or not i.UserInputType then return false end
 	if i.UserInputType == Enum.UserInputType.MouseButton1 then return true end
-	local ok, touchEnum = pcall(function()
-		return Enum.UserInputType.Touch
-	end)
-	return ok and touchEnum and i.UserInputType == touchEnum or false
+	return tostring(i.UserInputType):find("Touch") ~= nil
 end
 
 local function makeDraggable(handle, target, onTap)
@@ -2064,7 +2124,6 @@ local function toggle(key, text, cb)
 	paint()
 end
 
--- numeric control with - / + buttons AND a draggable slider (in sync)
 local function stepper(key, text, mn, mx, step, cb)
 	local r = rowH(46)
 
@@ -2297,7 +2356,7 @@ do -- Combat
 	toggle("KAPlayersOnly", "Players only")
 	stepper("KARange", "KA range (max 70)", 4, 70, 1)
 	stepper("KARate", "KA delay (s)", 0.3, 2, 0.05)
-	note("v4.1: after your Special Attack the game locks your movement for 3-4s - the hub clears that lock instantly and restores WalkSpeed/JumpPower.", 44)
+	note("v4.2: after your Special Attack the game locks your movement for 3-4s - the hub clears that lock instantly and restores WalkSpeed/JumpPower.", 44)
 
 	group("Attack Mode")
 	local modeBtn
@@ -2538,8 +2597,8 @@ do -- Combat
 	note("Holds your attributes at 100 on your screen every frame. Server Save also sends 100 through the game's own save remote every 15s - keep it OFF normally.", 60)
 
 	group("Anti-Grab")
-	toggle("AntiGrab", "Green QTE timing escape + movement fix", function() AG.cache = {} end)
-	note("Watches the shrinking QTE indicator and taps only when it turns GREEN, then restores movement.", 52)
+	toggle("AntiGrab", "Shrinking ring + Green QTE escape", function() AG.cache = {} AG.ringSizeHist = {} end)
+	note("Tracks the shrinking ring and GREEN timing window, taps 'Tap' at the right moment, then restores movement.", 52)
 end
 
 do -- Visuals
@@ -2554,7 +2613,7 @@ do -- Visuals
 	toggle("Tracers", "Tracers")
 	stepper("ESPDist", "ESP distance (max 5000)", 100, 5000, 100)
 	stepper("ESPTextSize", "ESP text size", 10, 24, 1)
-	note("v4.1: distance cap raised to 5000 studs. Huge distances draw many billboards - lower it on weak devices.", 36)
+	note("v4.2: distance cap raised to 5000 studs. Huge distances draw many billboards - lower it on weak devices.", 36)
 
 	group("World ESP")
 	toggle("WorldESP", "Enable World ESP")
@@ -2810,7 +2869,7 @@ end)
 showTab("Main")
 loadCfg(true)
 Status.set("v" .. VERSION .. " ready - tap DL to open")
-print(("[DinoHub v%s] loaded | KA max 70 | ESP max 5000 | sliders=on | antigrap=green QTE timing | firesignal=%s fireprompt=%s gethui=%s writefile=%s VIM=%s | no hooks installed"):format(
+print(("[DinoHub v%s] loaded | KA max 70 | ESP max 5000 | sliders=on | antigrap=ring+green QTE | firesignal=%s fireprompt=%s gethui=%s writefile=%s VIM=%s | no hooks installed"):format(
 	VERSION,
 	tostring(typeof(firesignal) == "function"),
 	tostring(typeof(fireproximityprompt) == "function"),
