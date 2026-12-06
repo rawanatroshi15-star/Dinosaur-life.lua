@@ -1,16 +1,16 @@
 --[[=========================================================
-  DinoLife Hub v3.9 | Dinosaur Life | place 75541741887441
+  DinoLife Hub v4.0 | Dinosaur Life | place 75541741887441
   COMPLETE build -> replace the whole file with this.
 
-  Whitelist fix:
-   - Adding a player automatically enables KAUseWhitelist (ON).
-   - Checks Player.Name, Player.DisplayName, Model.Name,
-     and model/player attributes so whitelisted players are
-     never targeted by Kill Aura.
-   - Search & added list show DisplayName when different.
+  v4.0 Green Timing Escape:
+   - Detects the shrinking ring / green timing window on the
+     Pounce / Latch "Tap" QTE instead of blind spam tapping.
+   - Checks UI element colors (green channel dominance + size)
+     and escape/Tap buttons, then fires signals + VIM click
+     right in the green window with a clean cooldown.
 =========================================================]]
 
-local VERSION = "3.9"
+local VERSION = "4.0"
 
 local Players = game:GetService("Players")
 local RS = game:GetService("RunService")
@@ -79,7 +79,7 @@ local REM_SUBSTATE = "AskServerToSetSubStateRemoteFunction"
 local EAT_REMOTES = { "StartEatingCarcassesRemotEvent", "VegetationEatingRemoteEvent", "InsectsEatingRemoteEvent" }
 local REST_SUBS = { "Resting", "Sleeping", "Sitting", "Rest" }
 local DRINK_SUB = "Drinking"
-local GRAB_WORDS = { "grabbed", "escape", "struggle", "mash", "break free", "shake off", "tap to", "bite back", "pinned" }
+local GRAB_WORDS = { "grabbed", "escape", "struggle", "mash", "break free", "shake off", "tap to", "tap", "bite back", "pinned", "latch", "pounce" }
 
 ---------------- status ----------------
 local Status = { text = "ready", fn = nil }
@@ -270,7 +270,12 @@ local function restoreMovement(deep)
 end
 
 ---------------- anti grab state (shared with KA) ----------------
-local AG = { cache = {}, cacheT = -100, lastMsg = 0, presses = 0, since = nil, who = nil, attackerUntil = 0, lastDeep = -100 }
+local AG = {
+	cache = {}, cacheT = -100, lastMsg = 0, presses = 0,
+	since = nil, who = nil, attackerUntil = 0, lastDeep = -100,
+	latchedUntil = 0, latchedWho = nil, ragdoll = false, lastTap = 0,
+	wasGreen = false,
+}
 
 ---------------- GUI roots ----------------
 local container
@@ -425,7 +430,7 @@ local function listButtons()
 					end
 					local par, gp = d.Parent, d.Parent and d.Parent.Parent
 					out[#out + 1] = {
-						btn = d, name = d.Name, text = txt,
+						btn = d, name = d.Name, text = txt, screen = sg.Name,
 						hay = norm(sg.Name) .. " " .. norm(d.Name) .. " " .. norm(txt) .. " "
 							.. norm(par and par.Name) .. " " .. norm(gp and gp.Name),
 					}
@@ -456,21 +461,26 @@ local function pressSignals(btn)
 	return ok
 end
 
-local function vimClick(btn)
+local function vimClickAt(x, y, quick)
+	if not VIM then return false end
+	pcall(function() VIM:SendMouseButtonEvent(x, y, 0, true, game, 0) end)
+	if not quick then task.wait(0.05) end
+	pcall(function() VIM:SendMouseButtonEvent(x, y, 0, false, game, 0) end)
+	return true
+end
+
+local function vimClick(btn, quick)
 	if not VIM then return false end
 	local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
 	local y = pos.Y
 	local sg = btn:FindFirstAncestorOfClass("ScreenGui")
 	if sg and sg.IgnoreGuiInset == false then y = y + GuiService:GetGuiInset().Y end
-	pcall(function() VIM:SendMouseButtonEvent(pos.X, y, 0, true, game, 0) end)
-	task.wait(0.06)
-	pcall(function() VIM:SendMouseButtonEvent(pos.X, y, 0, false, game, 0) end)
-	return true
+	return vimClickAt(pos.X, y, quick)
 end
 
 local function tapButton(btn)
 	if pressSignals(btn) then return true end
-	return vimClick(btn)
+	return vimClick(btn, false)
 end
 
 local PPS = game:GetService("ProximityPromptService")
@@ -654,7 +664,7 @@ local function killAuraTick()
 		if Cfg.KAButton then
 			local b = findAttackButton()
 			if not b then kaStatus("KA: NormalAttackButton not found (mobile layout only)") return end
-			if not vimClick(b) then pressSignals(b) end
+			if not vimClick(b, false) then pressSignals(b) end
 			fired = fired + 1
 		else
 			local main = findRemote(REM_ATTACK_MAIN)
@@ -688,14 +698,171 @@ local function killAuraTick()
 	kaStatus("KA: " .. best.name .. " (" .. math.floor(bestD) .. "m) mode=" .. KA_MODES[mode] .. " fired=" .. fired)
 end
 
----------------- anti grab ----------------
+---------------- anti grab & green-window QTE escape ----------------
+local function isGreenColor(col)
+	if typeof(col) ~= "Color3" then return false end
+	return (col.G > 0.55) and (col.G > col.R + 0.18) and (col.G > col.B + 0.18)
+end
+
+local function inspectEscapeQTE()
+	local buttons = {}
+	local greenReady = false
+	local pg = LP:FindFirstChild("PlayerGui")
+	if not pg then return buttons, false end
+
+	for _, sg in ipairs(pg:GetChildren()) do
+		if sg:IsA("ScreenGui") and sg ~= gui and sg.Enabled and not SKIP_GUIS[sg.Name] and sg.Name:sub(1, 6) ~= "Topbar" then
+			local scr = tostring(sg.Name or "")
+			local isEscapeGui = scr:find("SpecialAttack", 1, true) ~= nil
+				or scr:find("Latch", 1, true) ~= nil
+				or scr:find("Pin", 1, true) ~= nil
+				or scr:find("Grab", 1, true) ~= nil
+
+			treeWalk(sg, 500, 8, function(d)
+				if not visibleChain(d) then return end
+
+				if d:IsA("GuiObject") then
+					local sz = d.AbsoluteSize
+					local nearTap = (sz.X > 12 and sz.X < 420 and sz.Y > 12 and sz.Y < 420)
+					if nearTap and (isEscapeGui or d.AbsolutePosition.Y > 220) then
+						local col
+						if d:IsA("ImageLabel") or d:IsA("ImageButton") then
+							col = d.ImageColor3
+						end
+						if not col or not isGreenColor(col) then
+							if d:IsA("GuiObject") and d.BackgroundTransparency < 0.95 then
+								col = d.BackgroundColor3
+							end
+						end
+						if isGreenColor(col) then
+							greenReady = true
+						end
+					end
+				end
+
+				if d:IsA("GuiButton") and d.AbsoluteSize.X > 4 and d.AbsoluteSize.Y > 4 then
+					local txt = ""
+					if d:IsA("TextButton") then txt = d.Text end
+					if txt == "" then
+						local tl = d:FindFirstChildWhichIsA("TextLabel", true)
+						if tl then txt = tl.Text end
+					end
+					local par, gp = d.Parent, d.Parent and d.Parent.Parent
+					local hay = norm(sg.Name) .. " " .. norm(d.Name) .. " " .. norm(txt) .. " "
+						.. norm(par and par.Name) .. " " .. norm(gp and gp.Name)
+					local txtLow = tostring(txt or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+					local isTapBtn = (txtLow == "tap") or (txtLow:sub(1, 7) == "tap to ")
+					if isEscapeGui or isTapBtn or matchAny(hay, GRAB_WORDS) then
+						buttons[#buttons + 1] = {
+							btn = d, name = d.Name, text = txt, screen = sg.Name, hay = hay
+						}
+					end
+				end
+			end)
+		end
+	end
+
+	return buttons, greenReady
+end
+
+local function findEscapeButtons()
+	local btns = inspectEscapeQTE()
+	return btns
+end
+
 local function grabState()
 	local m = myModel()
 	if m and m:GetAttribute("IsWeldedToPlayer") == true then
 		return true, tostring(m:GetAttribute("NetworkOwnerPlayerName") or "?")
 	end
+	if os.clock() < AG.latchedUntil then
+		return true, tostring(AG.latchedWho or "latched")
+	end
+	if AG.ragdoll then
+		return true, tostring(AG.latchedWho or "pounced")
+	end
+	local escBtns, greenReady = inspectEscapeQTE()
+	if #escBtns > 0 or greenReady then
+		return true, tostring(AG.latchedWho or "escape QTE")
+	end
 	return false, nil
 end
+
+local function releaseLatchRemote()
+	local sp = findRemote(REM_ATTACK_SPECIAL)
+	if sp and sp.Parent and sp:IsA("RemoteEvent") then
+		pcall(sp.FireServer, sp, "Stop")
+		pcall(sp.FireServer, sp, "Cancel")
+		pcall(sp.FireServer, sp, "Escape")
+		pcall(sp.FireServer, sp, "BreakFree")
+	end
+end
+
+-- Listen to game latch/ragdoll/pounce events directly
+task.spawn(function()
+	for _ = 1, 20 do
+		if not alive then return end
+		local latchEv = findRemote("LatchedPlayersNotifyRemoteEvent")
+		if latchEv and latchEv:IsA("RemoteEvent") then
+			track(latchEv.OnClientEvent:Connect(function(payload)
+				if os.clock() < AG.attackerUntil then return end
+				local active = false
+				local who = nil
+				if type(payload) == "table" then
+					for _, v in pairs(payload) do
+						active = true
+						if typeof(v) == "Instance" then
+							who = v.Name
+						elseif type(v) == "table" and v.Name then
+							who = tostring(v.Name)
+						elseif v ~= nil then
+							who = tostring(v)
+						end
+					end
+				elseif payload ~= nil and payload ~= false then
+					active = true
+					who = tostring(payload)
+				end
+				if active then
+					AG.latchedUntil = os.clock() + 3.0
+					if who then AG.latchedWho = who end
+				else
+					AG.latchedUntil = 0
+					AG.ragdoll = false
+				end
+			end))
+		end
+
+		local ragEv = findRemote("TriggerRagdollRemoteEvent")
+		if ragEv and ragEv:IsA("RemoteEvent") then
+			track(ragEv.OnClientEvent:Connect(function(state)
+				if os.clock() < AG.attackerUntil then return end
+				AG.ragdoll = (state == true)
+				if state == true then
+					AG.latchedUntil = math.max(AG.latchedUntil, os.clock() + 2.5)
+				end
+			end))
+		end
+
+		local spEv = findRemote(REM_ATTACK_SPECIAL)
+		if spEv and spEv:IsA("RemoteEvent") then
+			track(spEv.OnClientEvent:Connect(function(action, ...)
+				if os.clock() < AG.attackerUntil then return end
+				local act = tostring(action or ""):lower()
+				if act == "latch" or act == "pounce" or act == "pin" or act == "start" then
+					AG.latchedUntil = os.clock() + 3.0
+				elseif act == "stop" or act == "cancel" or act == "unlatch" or act == "end" then
+					AG.latchedUntil = 0
+					AG.ragdoll = false
+					restoreMovement(true)
+				end
+			end))
+		end
+
+		if latchEv and ragEv and spEv then break end
+		task.wait(1.5)
+	end
+end)
 
 local function antiGrabTick()
 	if os.clock() < AG.attackerUntil then return end
@@ -704,53 +871,68 @@ local function antiGrabTick()
 
 	if not grabbed and AG.since then
 		AG.since = nil
+		AG.latchedWho = nil
+		AG.wasGreen = false
+		releaseLatchRemote()
 		restoreMovement(true)
 		task.delay(0.15, function() restoreMovement(true) end)
 		task.delay(0.4, function() restoreMovement(true) end)
-		Status.set("AntiGrab: escaped by " .. (AG.who or "?") .. " - movement restored")
+		Status.set("AntiGrab: escaped from " .. (AG.who or "grab") .. " - movement restored")
 		AG.who = nil
 		return
 	end
-	if not grabbed then return end
+	if not grabbed then
+		AG.wasGreen = false
+		return
+	end
 
 	if not AG.since then
 		AG.since = os.clock()
 		AG.who = who
-		Status.set("GRABBED by " .. who .. " - pressing the escape button (signals only)")
+		Status.set("POUNCED/GRABBED by " .. tostring(who) .. " - waiting for GREEN timing...")
 	end
 
-	if os.clock() - AG.lastDeep > 0.4 then
+	if os.clock() - AG.lastDeep > 0.35 then
 		AG.lastDeep = os.clock()
 		restoreMovement(true)
 	else
 		restoreMovement(false)
 	end
 
-	if os.clock() - AG.cacheT > 0.6 then
+	if os.clock() - AG.cacheT > 0.12 then
 		AG.cacheT = os.clock()
-		local out = {}
-		for _, e in ipairs(listButtons()) do
-			if matchAny(e.hay, GRAB_WORDS) then out[#out + 1] = e end
-		end
-		AG.cache = out
+		local btns, greenReady = inspectEscapeQTE()
+		AG.cache = btns
+		AG.greenReady = greenReady
 	end
 
-	local pressed = false
-	for _, e in ipairs(AG.cache) do
-		local b = e.btn
-		if b.Parent and visibleChain(b) then
-			if pressSignals(b) then pressed = true end
-			AG.presses = AG.presses + 1
-		end
-	end
+	-- Press only when green ring/indicator is active (or on rising edge) with 0.28s cooldown
+	local canPress = AG.greenReady and (not AG.wasGreen or (os.clock() - AG.lastTap > 0.28))
+	AG.wasGreen = AG.greenReady
 
-	if os.clock() - AG.lastMsg > 3 then
+	if canPress then
+		AG.lastTap = os.clock()
+		local pressed = false
+		for _, e in ipairs(AG.cache) do
+			local b = e.btn
+			if b.Parent and visibleChain(b) then
+				local s1 = pressSignals(b)
+				local s2 = vimClick(b, true)
+				if s1 or s2 then pressed = true end
+				AG.presses = AG.presses + 1
+			end
+		end
+		if not pressed and VIM then
+			local cam = workspace.CurrentCamera
+			local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+			if vimClickAt(vp.X * 0.5, vp.Y * 0.78, true) then
+				AG.presses = AG.presses + 1
+			end
+		end
+		Status.set("AntiGrab: GREEN HIT! (" .. AG.presses .. " hits)")
+	elseif os.clock() - AG.lastMsg > 2 then
 		AG.lastMsg = os.clock()
-		if pressed then
-			Status.set("AntiGrab: pressing escape (" .. AG.presses .. ") - grabbed by " .. who)
-		else
-			Status.set("GRABBED by " .. who .. " - no escape button found yet: use Record 60s while grabbed")
-		end
+		Status.set("AntiGrab: watching shrinking ring (" .. (AG.greenReady and "GREEN" or "red/shrinking") .. ") from " .. tostring(who))
 	end
 end
 
@@ -1653,7 +1835,7 @@ local function corner(p, r)
 end
 
 local function isPress(i)
-	return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch
+	return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType.Touch
 end
 
 local function makeDraggable(handle, target, onTap)
@@ -2113,7 +2295,7 @@ do -- Combat
 	toggle("KAPlayersOnly", "Players only")
 	stepper("KARange", "KA range (max 70)", 4, 70, 1)
 	stepper("KARate", "KA delay (s)", 0.3, 2, 0.05)
-	note("v3.9: after your Special Attack the game locks your movement for 3-4s - the hub clears that lock instantly and restores WalkSpeed/JumpPower.", 44)
+	note("v4.0: after your Special Attack the game locks your movement for 3-4s - the hub clears that lock instantly and restores WalkSpeed/JumpPower.", 44)
 
 	group("Attack Mode")
 	local modeBtn
@@ -2174,7 +2356,6 @@ do -- Combat
 		clr.Parent = r
 		corner(clr, 5)
 
-		-- Search results stay visible when keyboard closes; only hide if text is empty or added
 		local res = Instance.new("Frame")
 		res.Size = UDim2.new(1, 0, 0, 0)
 		res.AutomaticSize = Enum.AutomaticSize.Y
@@ -2188,7 +2369,6 @@ do -- Combat
 		rl.SortOrder = Enum.SortOrder.LayoutOrder
 		rl.Parent = res
 
-		-- Whitelisted players container + header
 		local addedHdr = Instance.new("TextLabel")
 		addedHdr.Size = UDim2.new(1, -6, 0, 16)
 		addedHdr.BackgroundTransparency = 1
@@ -2356,8 +2536,8 @@ do -- Combat
 	note("Holds your attributes at 100 on your screen every frame. Server Save also sends 100 through the game's own save remote every 15s - keep it OFF normally.", 60)
 
 	group("Anti-Grab")
-	toggle("AntiGrab", "Grab alert + escape buttons", function() AG.cache = {} end)
-	note("v3.9: escape presses buttons with SIGNALS only (no random mouse/keyboard clicks that ruin movement). It NEVER runs while YOU are the pounce attacker, and the moment you escape, WalkSpeed/Jump/stuck states are restored instantly. Detection = the game's own IsWeldedToPlayer grab flag. If escape still fails, use Record 60s while grabbed and send me the log.", 96)
+	toggle("AntiGrab", "Green QTE timing escape + movement fix", function() AG.cache = {} end)
+	note("Watches the shrinking QTE indicator and taps only when it turns GREEN, then restores movement.", 52)
 end
 
 do -- Visuals
@@ -2372,7 +2552,7 @@ do -- Visuals
 	toggle("Tracers", "Tracers")
 	stepper("ESPDist", "ESP distance (max 5000)", 100, 5000, 100)
 	stepper("ESPTextSize", "ESP text size", 10, 24, 1)
-	note("v3.9: distance cap raised to 5000 studs. Huge distances draw many billboards - lower it on weak devices.", 36)
+	note("v4.0: distance cap raised to 5000 studs. Huge distances draw many billboards - lower it on weak devices.", 36)
 
 	group("World ESP")
 	toggle("WorldESP", "Enable World ESP")
@@ -2590,7 +2770,7 @@ end)
 task.spawn(function()
 	while alive do
 		if Cfg.AntiGrab then pcall(antiGrabTick) end
-		task.wait(0.08)
+		task.wait(0.05)
 	end
 end)
 
@@ -2628,7 +2808,7 @@ end)
 showTab("Main")
 loadCfg(true)
 Status.set("v" .. VERSION .. " ready - tap DL to open")
-print(("[DinoHub v%s] loaded | KA max 70 | ESP max 5000 | sliders=on | whitelist=auto-on + multi-name match | firesignal=%s fireprompt=%s gethui=%s writefile=%s VIM=%s | no hooks installed"):format(
+print(("[DinoHub v%s] loaded | KA max 70 | ESP max 5000 | sliders=on | antigrap=green QTE timing | firesignal=%s fireprompt=%s gethui=%s writefile=%s VIM=%s | no hooks installed"):format(
 	VERSION,
 	tostring(typeof(firesignal) == "function"),
 	tostring(typeof(fireproximityprompt) == "function"),
