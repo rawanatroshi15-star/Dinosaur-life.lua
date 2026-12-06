@@ -1,26 +1,30 @@
 --[[=========================================================
-  DinoLife Hub v3.3 | Dinosaur Life | place 75541741887441
-  COMPLETE build - replace the whole file with this.
+  DinoLife Hub v3.4 | Dinosaur Life | place 75541741887441
+  FIXED build of v3.3 - replace the whole file with this one.
 
-  CONFIRMED from your spy report (the game's own code):
-   - Kill Aura  : AttackHandlerRemoteEvent(target Humanoid)
-                  + optional SpecialAttackRemoteEvent_PounceAttack(hum, bone)
-                  bone learned from MobileActionsMount / watching your attacks
-   - Inf Stats  : local freeze every frame + optional official save
-                  SaveCharacterStatsRemoteEvent(char, stat, 100)
-   - Auto Eat   : AskServerToStartOrStopCarryingRemoteEvent(carcass)
-                  -> plants/prompts/eating remotes as fallback
-   - Auto Water : AskServerToSetSubStateRemoteFunction("Drinking") -> nil
-   - Auto Rest  : rest prompts + "Resting"/"Sleeping"/"Sitting" substates
-   - Attack sounds via ReplicateEffectsRemoteEvent
-   - Tools     : Dump Everything (1 button, copies) + Record 60s (auto copy)
+  WHAT WAS FIXED vs v3.3
+   1. Menu groups were nested inside each other (every group went inside the previous one).
+   2. UI Scale +/- changed the number but not the real scale.
+   3. Auto Quest ran every ~2s (not 60s), flickered screens and sent real screen taps.
+   4. Anti-Grab scanned the whole GUI ~14x per second (lag) and also pressed normal buttons.
+   5. A __namecall hook + OnClientEvent on every remote was installed at LOAD time.
+      Now nothing is hooked until you press "Record 60s".
+   6. `part.FireServer = fn` assignments (impossible on Instances) removed;
+      bone / character name are now learned from the Recorder instead.
+   7. Inf Stats froze at the CURRENT value (e.g. 30) instead of full (100).
+   8. Prompt/button matching used substrings: "eat" matched "Seat", "rest" matched "Forest",
+      "lay" matched "Play". Now whole words only.
+   9. Chams highlights were parented INSIDE the animal models (touches the game tree).
+  10. Tap order: real screen taps (VirtualInputManager) are now the LAST fallback.
+  11. Attack-sound remote is OFF by default (its argument shape is a guess).
+  12. Kill Aura range capped at 25 studs (the server re-checks reach).
 
-  VERSION 3.3 -> header + status bar + console.
-  If you do NOT see v3.3, Delta cached the old file (use ?v=3.3).
+  STILL UNVERIFIED (never tested inside Roblox): Kill Aura damage, Auto Eat/Water/Rest flows,
+  Anti-Grab escape button. Use "Record 60s" while doing the action and send me the log.
   Risky toggles are never auto-enabled from a saved config.
 =========================================================]]
 
-local VERSION = "3.3"
+local VERSION = "3.4"
 
 local Players = game:GetService("Players")
 local RS = game:GetService("RunService")
@@ -51,7 +55,7 @@ local DEFAULTS = {
 	EatDrinkBelow = 40, StopFood = 90, StopWater = 90, RestBelow = 25, StopRest = 95,
 	AutoQuest = false,
 	AutoPickup = false, PickMeat = true, PickEggs = false, PickupRange = 10,
-	KillAura = false, KASpecial = true, KASound = true, KARange = 12, KARate = 0.7,
+	KillAura = false, KASpecial = true, KASound = false, KARange = 12, KARate = 0.7,
 	KAFriends = true, KAPlayersOnly = false, KAFace = false,
 	AntiGrab = false,
 	InfStamina = false, InfOxygen = false, InfFood = false, InfWater = false,
@@ -75,7 +79,7 @@ local setters = {}
 
 local LEGIT_SPEED = 32
 
----------------- confirmed names ----------------
+---------------- names taken from your spy report ----------------
 local REM_ATTACK_MAIN = "AttackHandlerRemoteEvent"
 local REM_ATTACK_SPECIAL = "SpecialAttackRemoteEvent_PounceAttack"
 local REM_EFFECTS = "ReplicateEffectsRemoteEvent"
@@ -85,7 +89,8 @@ local REM_SUBSTATE = "AskServerToSetSubStateRemoteFunction"
 local EAT_REMOTES = { "StartEatingCarcassesRemotEvent", "VegetationEatingRemoteEvent", "InsectsEatingRemoteEvent" }
 local REST_SUBS = { "Resting", "Sleeping", "Sitting", "Rest" }
 local DRINK_SUB = "Drinking"
-local GRAB_WORDS = { "grab", "escape", "struggle", "mash", "break free", "shake", "tap to", "bite back", "claw" }
+-- words/phrases of an escape prompt (whole words only)
+local GRAB_WORDS = { "grabbed", "escape", "struggle", "mash", "break free", "shake off", "tap to", "bite back", "pinned" }
 
 ---------------- status ----------------
 local Status = { text = "ready", fn = nil }
@@ -121,20 +126,41 @@ local function posOf(inst)
 	return bp and bp.Position or nil
 end
 
-local function treeWalk(root, maxNodes, maxDepth, cb)
+-- walks a tree, yielding now and then. cb(c) returning true stops the walk.
+-- desc(c) (optional) decides whether to go inside c. Only call from a thread that may yield.
+local function treeWalk(root, maxNodes, maxDepth, cb, desc)
 	local nodes, stop = 0, false
 	local function rec(node, depth)
-		if stop or depth >= maxDepth or nodes >= maxNodes then return end
+		if stop or depth >= maxDepth then return end
 		for _, c in ipairs(node:GetChildren()) do
-			if stop then return end
+			if stop or nodes >= maxNodes then stop = true return end
 			nodes = nodes + 1
 			if nodes % 400 == 0 then task.wait() end
-			cb(c)
-			rec(c, depth + 1)
+			if cb(c) == true then stop = true return end
+			if (not desc) or desc(c) then rec(c, depth + 1) end
 		end
 	end
 	rec(root, 0)
 	return nodes
+end
+
+-- "MeatChunk" -> "meat chunk" so whole-word matching works on CamelCase names
+local function norm(s)
+	s = tostring(s or "")
+	s = s:gsub("(%l)(%u)", "%1 %2")
+	return s:lower()
+end
+
+local function hasWord(hay, w)
+	if w:find(" ", 1, true) then return hay:find(w, 1, true) ~= nil end
+	return (" " .. hay .. " "):find("%f[%a]" .. w .. "%f[%A]") ~= nil
+end
+
+local function matchAny(hay, words)
+	for _, w in ipairs(words) do
+		if hasWord(hay, w) then return true end
+	end
+	return false
 end
 
 local STAT_CAND = {
@@ -165,22 +191,6 @@ local function isFriend(name)
 	end
 	friendCache[name] = r
 	return r
-end
-
-local function readScriptSource(name)
-	local ps = LP:FindFirstChild("PlayerScripts")
-	if not ps then return nil end
-	local found
-	treeWalk(ps, 900, 9, function(c)
-		if not found and c.Name == name and (c:IsA("LocalScript") or c:IsA("ModuleScript") or c:IsA("Script")) then
-			found = c
-		end
-	end)
-	if found then
-		local ok, src = pcall(function() return found.Source end)
-		if ok and src then return src end
-	end
-	return nil
 end
 
 ---------------- GUI roots ----------------
@@ -217,14 +227,15 @@ overlay.ZIndex = 1
 overlay.Parent = gui
 
 ---------------- living animals ----------------
-local liveCache = { t = -100, list = {} }
+local liveCache = { t = -100, list = {}, busy = false }
 local FOLDER_WORDS = { "animal", "dino", "npc", "mob", "creature", "prey", "enemy", "beast" }
 
 local function livingScan()
-	if os.clock() - liveCache.t < 0.4 then return liveCache.list end
+	if os.clock() - liveCache.t < 0.4 or liveCache.busy then return liveCache.list end
+	liveCache.busy = true
 	local out, seen = {}, {}
 	local me = myModel()
-	treeWalk(workspace, 6000, 4, function(c)
+	pcall(treeWalk, workspace, 6000, 4, function(c)
 		if c:IsA("Model") and not seen[c] and c ~= me and c.Name ~= LP.Name then
 			seen[c] = true
 			local hum = c:FindFirstChildOfClass("Humanoid")
@@ -251,8 +262,10 @@ local function livingScan()
 				end
 			end
 		end
+	end, function(c)
+		return c:IsA("Folder") or (c:IsA("Model") and not c:FindFirstChildOfClass("Humanoid"))
 	end)
-	liveCache = { t = os.clock(), list = out }
+	liveCache.list, liveCache.t, liveCache.busy = out, os.clock(), false
 	return out
 end
 
@@ -281,56 +294,43 @@ local function visibleChain(obj)
 	return true
 end
 
+-- visible buttons of the game's own PlayerGui (the hub and Roblox CoreGui are not scanned)
 local function listButtons()
 	local out = {}
-	for _, root in ipairs({ LP:FindFirstChild("PlayerGui"), game:GetService("CoreGui") }) do
-		if root then
-			treeWalk(root, 1500, 8, function(d)
-				if d:IsA("GuiButton") and not d:IsDescendantOf(gui) then
-					local sg = d:FindFirstAncestorOfClass("ScreenGui")
-					if sg and sg ~= gui and visibleChain(d) and d.AbsoluteSize.X > 4 and d.AbsoluteSize.Y > 4 then
-						local txt = ""
-						if d:IsA("TextButton") then txt = d.Text end
-						if txt == "" then
-							local tl = d:FindFirstChildWhichIsA("TextLabel", true)
-							if tl then txt = tl.Text end
-						end
-						local par, gp = d.Parent, d.Parent and d.Parent.Parent
-						out[#out + 1] = {
-							btn = d, name = d.Name, text = txt,
-							hay = ((sg and sg.Name or "") .. " " .. d.Name .. " " .. txt .. " "
-								.. (par and par.Name or "") .. " " .. (gp and gp.Name or "")):lower(),
-						}
-					end
+	local pg = LP:FindFirstChild("PlayerGui")
+	if not pg then return out end
+	treeWalk(pg, 2500, 10, function(d)
+		if d:IsA("GuiButton") and visibleChain(d) and d.AbsoluteSize.X > 4 and d.AbsoluteSize.Y > 4 then
+			local sg = d:FindFirstAncestorOfClass("ScreenGui")
+			if sg and sg ~= gui then
+				local txt = ""
+				if d:IsA("TextButton") then txt = d.Text end
+				if txt == "" then
+					local tl = d:FindFirstChildWhichIsA("TextLabel", true)
+					if tl then txt = tl.Text end
 				end
-			end)
+				local par, gp = d.Parent, d.Parent and d.Parent.Parent
+				out[#out + 1] = {
+					btn = d, name = d.Name, text = txt,
+					hay = norm(sg.Name) .. " " .. norm(d.Name) .. " " .. norm(txt) .. " "
+						.. norm(par and par.Name) .. " " .. norm(gp and gp.Name),
+				}
+			end
 		end
-	end
+	end)
 	return out
 end
 
-local function tapButton(btn, hold)
-	hold = hold or 0.15
+-- fire the button's own handlers (no screen touch)
+local function pressSignals(btn)
 	local ok = false
-	if VIM then
-		local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
-		local y = pos.Y
-		local sg = btn:FindFirstAncestorOfClass("ScreenGui")
-		if sg and sg.IgnoreGuiInset == false then y = y + GuiService:GetGuiInset().Y end
-		pcall(function() VIM:SendMouseButtonEvent(pos.X, y, 0, true, game, 0) end)
-		task.wait(hold)
-		pcall(function() VIM:SendMouseButtonEvent(pos.X, y, 0, false, game, 0) end)
-		return true
-	end
 	if typeof(firesignal) == "function" then
-		pcall(firesignal, btn.MouseButton1Down)
-		task.wait(hold)
-		ok = pcall(firesignal, btn.MouseButton1Up) or ok
-		ok = pcall(firesignal, btn.MouseButton1Click) or ok
-		ok = pcall(firesignal, btn.Activated) or ok
+		local a = pcall(firesignal, btn.MouseButton1Click)
+		local b = pcall(firesignal, btn.Activated)
+		ok = a or b
 	end
 	if not ok and typeof(getconnections) == "function" then
-		for _, sn in ipairs({ "MouseButton1Down", "MouseButton1Click", "Activated" }) do
+		for _, sn in ipairs({ "MouseButton1Click", "Activated" }) do
 			local okc, cons = pcall(getconnections, btn[sn])
 			if okc and type(cons) == "table" then
 				for _, cc in ipairs(cons) do
@@ -342,10 +342,29 @@ local function tapButton(btn, hold)
 	return ok
 end
 
+local function vimClick(btn)
+	if not VIM then return false end
+	local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
+	local y = pos.Y
+	local sg = btn:FindFirstAncestorOfClass("ScreenGui")
+	if sg and sg.IgnoreGuiInset == false then y = y + GuiService:GetGuiInset().Y end
+	pcall(function() VIM:SendMouseButtonEvent(pos.X, y, 0, true, game, 0) end)
+	task.wait(0.06)
+	pcall(function() VIM:SendMouseButtonEvent(pos.X, y, 0, false, game, 0) end)
+	return true
+end
+
+-- signals first, a real screen tap only if signals are not possible
+local function tapButton(btn)
+	if pressSignals(btn) then return true end
+	return vimClick(btn)
+end
+
 local KIND_PAT = {
-	eat   = { "eat", "food", "meat", "graze", "vegetation", "grass", "plant", "devour", "feed", "grab" },
-	drink = { "drink", "water", "thirst", "hydrate" },
-	rest  = { "rest", "sleep", "lay", "nap", "sit" },
+	eat   = { "eat", "eating", "food", "meat", "carcass", "graze", "grazing", "vegetation", "grass",
+		"plant", "plants", "bush", "berry", "berries", "fruit", "leaf", "leaves", "devour", "feed", "insect", "insects" },
+	drink = { "drink", "drinking", "water", "thirst", "hydrate" },
+	rest  = { "rest", "resting", "sleep", "sleeping", "nap", "lay", "sit", "sitting" },
 }
 local function promptMatching(kind, rootPos)
 	local best, bestD
@@ -353,17 +372,14 @@ local function promptMatching(kind, rootPos)
 	treeWalk(workspace, 9000, 8, function(c)
 		if c:IsA("ProximityPrompt") and c.Enabled and not c:IsDescendantOf(espFolder) then
 			local par = c.Parent
-			local hay = (c.ActionText .. " " .. c.ObjectText .. " " .. (par and par.Name or "")):lower()
-			for _, w in ipairs(words) do
-				if hay:find(w, 1, true) then
-					local p = par and posOf(par)
-					if p and rootPos then
-						local d = (p - rootPos).Magnitude
-						if d <= c.MaxActivationDistance + 4 and (not bestD or d < bestD) then
-							best, bestD = c, d
-						end
+			local hay = norm(c.ActionText) .. " " .. norm(c.ObjectText) .. " " .. norm(par and par.Name)
+			if matchAny(hay, words) then
+				local p = par and posOf(par)
+				if p and rootPos then
+					local d = (p - rootPos).Magnitude
+					if d <= c.MaxActivationDistance + 4 and (not bestD or d < bestD) then
+						best, bestD = c, d
 					end
-					break
 				end
 			end
 		end
@@ -371,8 +387,8 @@ local function promptMatching(kind, rootPos)
 	return best
 end
 
----------------- kill aura (real confirmed combo) ----------------
-local KA = { bone = "Capsule_Wrist L", boneHooked = false, lastMsg = "", lastMsgT = -100 }
+---------------- kill aura ----------------
+local KA = { bone = "Capsule_Wrist L", lastMsg = "", lastMsgT = -100 }
 local function kaStatus(msg)
 	if os.clock() - KA.lastMsgT > 2.5 or KA.lastMsg ~= msg then
 		KA.lastMsg, KA.lastMsgT = msg, os.clock()
@@ -380,31 +396,8 @@ local function kaStatus(msg)
 	end
 end
 
-pcall(function()
-	local src = readScriptSource("MobileActionsMount")
-	if src then
-		local b = src:match('["\'](Capsule[^"\']*)["\']')
-		if b then KA.bone = b end
-	end
-end)
-
-local function watchBone()
-	if KA.boneHooked then return end
-	local r = findRemote(REM_ATTACK_SPECIAL)
-	if not r or not r.Parent then return end
-	pcall(function()
-		local old = r.FireServer
-		r.FireServer = function(self, hum, bone, ...)
-			if type(bone) == "string" and #bone < 60 then KA.bone = bone end
-			return old(self, hum, bone, ...)
-		end
-		KA.boneHooked = true
-	end)
-end
-
 local function faceTarget(pos)
-	local m = myModel()
-	local root = rootOf(m)
+	local root = rootOf(myModel())
 	if not root then return end
 	local look = Vector3.new(pos.X, root.Position.Y, pos.Z)
 	if (look - root.Position).Magnitude < 0.5 then return end
@@ -428,7 +421,7 @@ local function attackSound(kind)
 	local m = myModel()
 	if not m then return end
 	local head = m:FindFirstChild("Head") or rootOf(m)
-	if not head then return end
+	if not head or not head:IsA("BasePart") then return end
 	local rem = findRemote(REM_EFFECTS)
 	if not (rem and rem.Parent) then return end
 	local info = {
@@ -437,17 +430,15 @@ local function attackSound(kind)
 		AnimalType = m:GetAttribute("AnimalType") or "LandDinos",
 		PartRef = head,
 	}
-	local pos = nil
-	if head:IsA("BasePart") then pos = head.Position end
-	if not pos then local r0 = rootOf(m) if r0 then pos = r0.Position end end
-	if pos then pcall(rem.FireServer, rem, kind, pos, info) end
+	pcall(rem.FireServer, rem, kind, head.Position, info)
 end
 
 local function killAuraTick()
 	local root = rootOf(myModel())
 	if not root then kaStatus("KA: no character") return end
-	local best, bestD = nearestKA(root, math.min(Cfg.KARange, 40))
-	if not best then kaStatus("KA: nobody in range " .. math.min(Cfg.KARange, 40)) return end
+	local range = math.min(Cfg.KARange, 25)
+	local best, bestD = nearestKA(root, range)
+	if not best then kaStatus("KA: nobody in range " .. range) return end
 	if Cfg.KAFace then pcall(faceTarget, best.root.Position) end
 	local main = findRemote(REM_ATTACK_MAIN)
 	if not main or not main.Parent then
@@ -469,68 +460,49 @@ local function killAuraTick()
 end
 
 ---------------- anti grab ----------------
-local GRAB = { lastVim = 0, lastMsg = 0, presses = 0 }
+-- Only buttons that APPEAR after you switched it on and look like an escape prompt are pressed,
+-- so normal always-visible action buttons are left alone. Switch it on BEFORE you get grabbed.
+local AG = { base = nil, cache = {}, cacheT = -100, lastVim = 0, lastMsg = 0, presses = 0 }
+
+local function agRefresh()
+	AG.cacheT = os.clock()
+	local list = listButtons()
+	if not AG.base then
+		AG.base = {}
+		for _, e in ipairs(list) do AG.base[e.btn] = true end
+		AG.cache = {}
+		return
+	end
+	local out = {}
+	for _, e in ipairs(list) do
+		if not AG.base[e.btn] and matchAny(e.hay, GRAB_WORDS) then out[#out + 1] = e end
+	end
+	AG.cache = out
+end
+
 local function antiGrabTick()
+	if os.clock() - AG.cacheT > 0.6 then agRefresh() end
 	local found = false
-	for _, e in ipairs(listButtons()) do
-		local hit = false
-		for _, w in ipairs(GRAB_WORDS) do
-			if e.hay:find(w, 1, true) then hit = true break end
-		end
-		if hit then
+	for _, e in ipairs(AG.cache) do
+		local b = e.btn
+		if b.Parent and visibleChain(b) then
 			found = true
-			if typeof(firesignal) == "function" then
-				pcall(firesignal, e.btn.MouseButton1Click)
-				pcall(firesignal, e.btn.Activated)
+			pressSignals(b)
+			if VIM and os.clock() - AG.lastVim > 0.25 then
+				AG.lastVim = os.clock()
+				vimClick(b)
 			end
-			if typeof(getconnections) == "function" then
-				for _, sn in ipairs({ "MouseButton1Click", "Activated" }) do
-					local okc, cons = pcall(getconnections, e.btn[sn])
-					if okc and type(cons) == "table" then
-						for _, cc in ipairs(cons) do pcall(function() cc:Fire() end) end
-					end
-				end
-			end
-			if VIM and os.clock() - GRAB.lastVim > 0.25 then
-				local pos = e.btn.AbsolutePosition + e.btn.AbsoluteSize / 2
-				pcall(function() VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 0) end)
-				task.wait(0.03)
-				pcall(function() VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 0) end)
-				GRAB.lastVim = os.clock()
-			end
-			GRAB.presses = GRAB.presses + 1
+			AG.presses = AG.presses + 1
 		end
 	end
-	if found and os.clock() - GRAB.lastMsg > 1.5 then
-		GRAB.lastMsg = os.clock()
-		Status.set("AntiGrab: escaping! (presses: " .. GRAB.presses .. ")")
+	if found and os.clock() - AG.lastMsg > 1.5 then
+		AG.lastMsg = os.clock()
+		Status.set("AntiGrab: escaping! (presses: " .. AG.presses .. ")")
 	end
 end
 
 ---------------- infinite stats ----------------
-local Inf = { max = {}, model = nil, lastLog = 0, lastSave = 0, char = "StarterCharacter1", charHooked = false }
-
-pcall(function()
-	local src = readScriptSource("StatsSetupAndSavingHandler")
-	if src then
-		local n = src:match('SaveCharacterStatsRemoteEvent:FireServer%(%s*["\']([^"\']+)["\']')
-		if n then Inf.char = n end
-	end
-end)
-
-local function watchChar()
-	if Inf.charHooked then return end
-	local r = findRemote(REM_SAVE_STATS)
-	if not r or not r.Parent then return end
-	pcall(function()
-		local old = r.FireServer
-		r.FireServer = function(self, name, ...)
-			if type(name) == "string" and #name < 40 then Inf.char = name end
-			return old(self, name, ...)
-		end
-		Inf.charHooked = true
-	end)
-end
+local Inf = { max = {}, model = nil, lastLog = 0, lastSave = 0, char = "StarterCharacter1" }
 
 local function saveStat(name)
 	local r = findRemote(REM_SAVE_STATS)
@@ -553,14 +525,15 @@ local function infStatsTick()
 		local v = m:GetAttribute(n)
 		if type(v) == "number" then
 			any = true
-			local mx = Inf.max[n] or 0
-			if v > mx then mx = v Inf.max[n] = mx end
+			-- stats are percentages: hold at 100 (or higher if the game really goes higher)
+			local mx = math.max(100, Inf.max[n] or 0, v)
+			Inf.max[n] = mx
 			if math.abs(v - mx) > 0.01 then
 				pcall(function() m:SetAttribute(n, mx) end)
 			end
 		end
 	end
-	if Cfg.InfServerSave and #targets > 0 and os.clock() - Inf.lastSave > 15 then
+	if Cfg.InfServerSave and os.clock() - Inf.lastSave > 15 then
 		Inf.lastSave = os.clock()
 		for _, n in ipairs(targets) do
 			if saveStat(n) then any = true end
@@ -568,7 +541,7 @@ local function infStatsTick()
 	end
 	if any and os.clock() - Inf.lastLog > 4 then
 		Inf.lastLog = os.clock()
-		Status.set("Inf stats: at max (char=" .. Inf.char .. (Cfg.InfServerSave and ", saving" or "") .. ")")
+		Status.set("Inf stats: holding max (char=" .. Inf.char .. (Cfg.InfServerSave and ", saving" or "") .. ")")
 	end
 end
 
@@ -704,7 +677,7 @@ do
 	hold("DOWN", 62, "down")
 end
 
----------------- survival (real flows from the spy report) ----------------
+---------------- survival ----------------
 local Surv = { busy = false, cool = {} }
 local function cooled(kind) return os.clock() >= (Surv.cool[kind] or 0) end
 
@@ -890,23 +863,19 @@ local function claimAll()
 		local pg = LP:FindFirstChild("PlayerGui")
 		if not pg then return end
 		for _, sg in ipairs(pg:GetChildren()) do
-			if sg:IsA("ScreenGui") then
+			if sg:IsA("ScreenGui") and sg ~= gui then
 				local wanted = false
 				for _, n in ipairs(CLAIM_GUIS) do
 					if sg.Name == n then wanted = true break end
 				end
-				local hasClaim = false
-				treeWalk(sg, 600, 8, function(d)
-					if d.Name == "ClaimButton" and d:IsA("GuiButton") then hasClaim = true end
-				end)
-				if wanted or hasClaim then
+				if wanted then
 					local was = sg.Enabled
 					sg.Enabled = true
-					task.wait(0.2)
+					task.wait(0.25)
 					treeWalk(sg, 600, 8, function(d)
 						if d.Name == "ClaimButton" and d:IsA("GuiButton") and visibleChain(d) then
-							if tapButton(d, 0.1) then pressed = pressed + 1 end
-							task.wait(0.3)
+							if tapButton(d) then pressed = pressed + 1 end
+							task.wait(0.4)
 						end
 					end)
 					sg.Enabled = was
@@ -1055,8 +1024,8 @@ local function espSet(target, adornee, text, color, size, chams)
 			h.FillTransparency = 0.6
 			h.OutlineTransparency = 0.15
 			h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-			local okp = pcall(function() h.Parent = target end)
-			if not okp or not h.Parent then h.Adornee = target h.Parent = espFolder end
+			h.Adornee = target
+			h.Parent = espFolder
 			o.hl = h
 		end
 		o.hl.FillColor = color
@@ -1115,7 +1084,7 @@ track(RS.RenderStepped:Connect(function()
 	end
 end))
 
-local LEAF_WORDS = { "leaf", "leaves", "bush", "berry", "fruit", "plant", "graze", "grass" }
+local LEAF_WORDS = { "leaf", "leaves", "bush", "berry", "berries", "fruit", "plant", "graze", "grass" }
 local function dietColor(m)
 	local d = "other"
 	for _, v in pairs(m:GetAttributes()) do
@@ -1142,7 +1111,7 @@ local function espTick()
 	if Cfg.ESP then
 		for _, e in ipairs(livingScan()) do
 			local m = e.model
-			if m ~= mm then
+			if m ~= mm and m.Parent then
 				local d = origin and (e.root.Position - origin).Magnitude or 0
 				if d <= Cfg.ESPDist then
 					local parts = {}
@@ -1199,25 +1168,21 @@ local function espTick()
 		if Cfg.WLeaves then
 			if os.clock() - ESP.leafT > 25 then
 				ESP.leafT = os.clock()
-				local found, seen, count = {}, {}, 0
+				local found, seen = {}, {}
 				treeWalk(workspace, 20000, 10, function(c)
 					if c:IsA("ProximityPrompt") then
 						local par = c.Parent
-						local hay = (c.ActionText .. " " .. c.ObjectText .. " " .. (par and par.Name or "")):lower()
-						for _, w in ipairs(LEAF_WORDS) do
-							if hay:find(w, 1, true) then
-								local target = par
-								if par and par:IsA("BasePart") and par.Parent and par.Parent:IsA("Model")
-									and not par.Parent:FindFirstChildOfClass("Humanoid") then
-									target = par.Parent
-								end
-								if not seen[target] and not target:FindFirstChildOfClass("Humanoid") then
-									seen[target] = true
-									found[#found + 1] = target
-									count = count + 1
-									if count >= 100 then return end
-								end
-								break
+						local hay = norm(c.ActionText) .. " " .. norm(c.ObjectText) .. " " .. norm(par and par.Name)
+						if par and matchAny(hay, LEAF_WORDS) then
+							local target = par
+							if par:IsA("BasePart") and par.Parent and par.Parent:IsA("Model")
+								and not par.Parent:FindFirstChildOfClass("Humanoid") then
+								target = par.Parent
+							end
+							if not seen[target] and not target:FindFirstChildOfClass("Humanoid") then
+								seen[target] = true
+								found[#found + 1] = target
+								if #found >= 100 then return true end
 							end
 						end
 					end
@@ -1252,12 +1217,13 @@ local function espTick()
 end
 
 ---------------- recorder (60s, auto copy) ----------------
+-- Nothing is hooked until you press the Record button. The __namecall hook it installs
+-- cannot be removed until you re-join, but it only passes calls through once recording ends.
 local REC_SECS = 60
 local recBtn = nil
 local Rec = {
-	on = false, deadline = 0, lines = {}, outMode = "none",
-	hookedOut = {}, hookedIn = {}, attrLast = {}, seenUIs = {}, promptLast = {},
-	lastUi = -100, lastPrompt = -100, lastDiscover = 0, lastShown = -1, ncHooked = false,
+	on = false, deadline = 0, lines = {}, attrLast = {}, seenUIs = {}, promptSeen = {},
+	recent = {}, inConns = {}, lastUi = -100, lastPrompt = -100, lastShown = -1, hook = "none",
 }
 
 local function recFmt(v)
@@ -1283,7 +1249,7 @@ end
 
 local function recJoin(args)
 	local parts = {}
-	for _, a in ipairs(args) do parts[#parts + 1] = recFmt(a) end
+	for i = 1, (args.n or #args) do parts[#parts + 1] = recFmt(args[i]) end
 	return table.concat(parts, " , ")
 end
 
@@ -1294,95 +1260,84 @@ end
 
 function Rec.log(tag, text)
 	if not Rec.on then return end
+	local key = tag .. text
+	local t = os.clock()
+	local last = Rec.recent[key]
+	if last and t - last < 1 then return end
+	Rec.recent[key] = t
 	Rec.lines[#Rec.lines + 1] = string.format("[%s] %-6s %s", recTS(), tag, text)
-	if #Rec.lines > 400 then table.remove(Rec.lines, 1) end
+	if #Rec.lines > 500 then table.remove(Rec.lines, 1) end
 end
 
-local function recWrapOut(c)
-	if Rec.hookedOut[c] then return end
-	Rec.hookedOut[c] = true
-	if c:IsA("RemoteEvent") then
-		pcall(function()
-			local old = c.FireServer
-			local wrap = function(self, ...)
-				Rec.log("OUT", "Ev:" .. tostring(c.Name) .. " <- " .. recJoin({ ... }))
-				return old(self, ...)
+-- called (from a new thread) for every FireServer / InvokeServer of the game while recording
+local function recOnCall(m, self, args)
+	if not Rec.on then return end
+	local nm = tostring(self.Name)
+	Rec.log("OUT", (m == "FireServer" and "Ev:" or "Fn:") .. nm .. " <- " .. recJoin(args))
+	-- learn the real values the game itself sends
+	if nm == REM_SAVE_STATS and type(args[1]) == "string" and #args[1] < 40 then Inf.char = args[1] end
+	if nm == REM_ATTACK_SPECIAL and type(args[2]) == "string" and #args[2] < 60 then KA.bone = args[2] end
+end
+
+local function recInstallHook()
+	env.__DinoRecFn = recOnCall
+	if env.__DinoRecHooked then return true end
+	if typeof(hookmetamethod) ~= "function" or typeof(getnamecallmethod) ~= "function" then return false end
+	local old
+	local wrapper = function(self, ...)
+		local m = getnamecallmethod()
+		if (m == "FireServer" or m == "InvokeServer") and typeof(self) == "Instance" then
+			local fn = env.__DinoRecFn
+			if fn then
+				local mine = false
+				if typeof(checkcaller) == "function" then mine = checkcaller() end
+				if not mine then task.spawn(fn, m, self, table.pack(...)) end
 			end
-			if typeof(newcclosure) == "function" then wrap = newcclosure(wrap) end
-			c.FireServer = wrap
-			Rec.outMode = "instance"
-		end)
-	elseif c:IsA("RemoteFunction") then
-		pcall(function()
-			local old = c.InvokeServer
-			local wrap = function(self, ...)
-				Rec.log("OUT", "Fn:" .. tostring(c.Name) .. " <- " .. recJoin({ ... }))
-				return old(self, ...)
-			end
-			if typeof(newcclosure) == "function" then wrap = newcclosure(wrap) end
-			c.InvokeServer = wrap
-			Rec.outMode = "instance"
-		end)
+		end
+		return old(self, ...)
 	end
+	if typeof(newcclosure) == "function" then wrapper = newcclosure(wrapper) end
+	local ok, res = pcall(hookmetamethod, game, "__namecall", wrapper)
+	if not ok then return false end
+	old = res
+	env.__DinoRecHooked = true
+	return true
 end
 
-local function recHookIn(c)
-	if c:IsA("RemoteEvent") and not Rec.hookedIn[c] then
-		Rec.hookedIn[c] = true
-		pcall(function()
-			c.OnClientEvent:Connect(function(...)
-				Rec.log("IN", "Ev:" .. tostring(c.Name) .. " -> " .. recJoin({ ... }))
+local function recConnectIn()
+	for _, c in ipairs(Rec.inConns) do pcall(function() c:Disconnect() end) end
+	Rec.inConns = {}
+	local n = 0
+	treeWalk(RepStorage, 15000, 12, function(c)
+		if n < 400 and c:IsA("RemoteEvent") then
+			n = n + 1
+			local ok, cn = pcall(function()
+				return c.OnClientEvent:Connect(function(...)
+					Rec.log("IN", "Ev:" .. tostring(c.Name) .. " -> " .. recJoin(table.pack(...)))
+				end)
 			end)
-		end)
-	end
-end
-
-local function recDiscover()
-	treeWalk(RepStorage, 20000, 12, function(c)
-		if c:IsA("RemoteEvent") then
-			recWrapOut(c)
-			recHookIn(c)
-		elseif c:IsA("RemoteFunction") then
-			recWrapOut(c)
+			if ok and cn then Rec.inConns[#Rec.inConns + 1] = cn end
 		end
 	end)
-	if Rec.outMode ~= "instance" and not Rec.ncHooked then
-		pcall(function()
-			if typeof(getrawmetatable) == "function" and typeof(getnamecallmethod) == "function"
-				and typeof(hookmetamethod) == "function" then
-				local mt = getrawmetatable(game)
-				if mt and type(mt.__namecall) == "function" then
-					local old = mt.__namecall
-					hookmetamethod(game, "__namecall", function(self, ...)
-						local m
-						pcall(function() m = getnamecallmethod() end)
-						if m == "FireServer" or m == "InvokeServer" then
-							Rec.log("OUT", "NC " .. tostring(m) .. " " .. tostring(self.ClassName) .. ":"
-								.. tostring(self.Name) .. " <- " .. recJoin({ ... }))
-						end
-						return old(self, ...)
-					end)
-					Rec.ncHooked = true
-					Rec.outMode = "namecall"
-				end
-			end
-		end)
-	end
 end
 
 local function recAttrTick()
 	local m = myModel()
 	if not m then return end
 	for name, v in pairs(m:GetAttributes()) do
-		local interesting = name == "Stamina" or name == "Oxygen" or name == "Water" or name == "Food"
-			or name == "MovementState" or name == "TargetSpeed" or name == "StaminaRanOut"
-			or name == "GrowthPercentage" or name == "ShouldRun" or type(v) == "string"
-		if interesting and name ~= "FacingDirection" then
+		if name ~= "FacingDirection" then
 			local last = Rec.attrLast[name]
-			if last ~= nil and tostring(last) ~= tostring(v) then
+			if last == nil then
+				Rec.attrLast[name] = v
+			elseif type(v) == "number" and type(last) == "number" then
+				if math.abs(v - last) >= 2 then
+					Rec.log("ATTR", tostring(name) .. " " .. string.format("%.1f -> %.1f", last, v))
+					Rec.attrLast[name] = v
+				end
+			elseif tostring(last) ~= tostring(v) then
 				Rec.log("ATTR", tostring(name) .. " " .. tostring(last) .. " -> " .. tostring(v))
+				Rec.attrLast[name] = v
 			end
-			Rec.attrLast[name] = v
 		end
 	end
 	local hum = m:FindFirstChildOfClass("Humanoid")
@@ -1399,14 +1354,14 @@ local function recUiTick()
 	local pg = LP:FindFirstChild("PlayerGui")
 	if not pg then return end
 	for _, sg in ipairs(pg:GetChildren()) do
-		if sg:IsA("ScreenGui") and sg.Enabled and not Rec.seenUIs[sg] then
+		if sg:IsA("ScreenGui") and sg ~= gui and sg.Enabled and not Rec.seenUIs[sg] then
 			Rec.seenUIs[sg] = os.clock()
 			Rec.log("UI+", "screen appeared: " .. sg.Name)
 			local n = 0
 			treeWalk(sg, 600, 8, function(d)
 				if d:IsA("GuiButton") and n < 10 then
 					n = n + 1
-					Rec.log("UI", string.format("%s | %s text=%q (%dx%d @%d,%d)", sg.Name, d.Name,
+					Rec.log("UI", string.format("%s | %s text=%q (%.0fx%.0f @%.0f,%.0f)", sg.Name, d.Name,
 						(d:IsA("TextButton") and d.Text or ""), d.AbsoluteSize.X, d.AbsoluteSize.Y,
 						d.AbsolutePosition.X, d.AbsolutePosition.Y))
 				end
@@ -1414,18 +1369,9 @@ local function recUiTick()
 		end
 	end
 	for _, e in ipairs(listButtons()) do
-		for _, w in ipairs(GRAB_WORDS) do
-			if e.hay:find(w, 1, true) then
-				local key = e.name .. e.text
-				local last = Rec.promptLast[key]
-				if not last or os.clock() - last > 3 then
-					Rec.promptLast[key] = os.clock()
-					Rec.log("UI", "GRAB? @pos=" .. math.floor(e.btn.AbsolutePosition.X) .. ","
-						.. math.floor(e.btn.AbsolutePosition.Y) .. " text=" .. string.format("%q", e.text)
-						.. " name=" .. e.name)
-				end
-				break
-			end
+		if matchAny(e.hay, GRAB_WORDS) or hasWord(e.hay, "grab") then
+			Rec.log("UI", string.format("GRAB? name=%s text=%q @%.0f,%.0f", e.name, e.text,
+				e.btn.AbsolutePosition.X, e.btn.AbsolutePosition.Y))
 		end
 	end
 end
@@ -1433,15 +1379,15 @@ end
 local function recPromptTick()
 	local root = rootOf(myModel())
 	if not root then return end
-	treeWalk(workspace, 30000, 12, function(c)
+	treeWalk(workspace, 15000, 12, function(c)
 		if c:IsA("ProximityPrompt") and c.Enabled then
 			local par = c.Parent
-			if par:IsA("BasePart") then
+			if par and par:IsA("BasePart") then
 				local d = (par.Position - root.Position).Magnitude
 				if d <= 40 then
 					local key = par.Name .. c.ActionText
-					if not Rec.promptLast[key] then
-						Rec.promptLast[key] = true
+					if not Rec.promptSeen[key] then
+						Rec.promptSeen[key] = true
 						Rec.log("PROM", string.format("%s Action=%q Object=%q @%.0fm", par.Name, c.ActionText, c.ObjectText, d))
 					end
 				end
@@ -1453,7 +1399,10 @@ end
 local function recFinish(manual)
 	if not Rec.on then return end
 	Rec.on = false
-	local header = ("== DinoLife record (%ss) | %s =="):format(REC_SECS, manual and "stopped early" or "done")
+	env.__DinoRecFn = nil
+	for _, c in ipairs(Rec.inConns) do pcall(function() c:Disconnect() end) end
+	Rec.inConns = {}
+	local header = ("== DinoLife record (%ss) | %s | hook=%s =="):format(REC_SECS, manual and "stopped early" or "done", Rec.hook)
 	local text = header .. "\n" .. table.concat(Rec.lines, "\n")
 	for i = 1, #text, 3000 do print(text:sub(i, i + 2999)) end
 	local clip = (typeof(setclipboard) == "function") and setclipboard or toclipboard
@@ -1469,17 +1418,19 @@ local function recStart()
 		recFinish(true)
 		return
 	end
+	Rec.lines, Rec.attrLast, Rec.seenUIs, Rec.promptSeen, Rec.recent = {}, {}, {}, {}, {}
+	Rec.lastShown = -1
+	Rec.hook = recInstallHook() and "namecall" or "none"
 	Rec.on = true
 	Rec.deadline = os.clock() + REC_SECS
-	Rec.lines = {}
-	Rec.attrLast = {}
-	Rec.seenUIs = {}
-	Rec.promptLast = {}
-	Rec.lastShown = -1
-	recDiscover()
-	Rec.log("SPY", "recording started (" .. REC_SECS .. "s) | outMode=" .. Rec.outMode)
+	task.spawn(function() pcall(recConnectIn) end)
+	Rec.log("SPY", "recording started (" .. REC_SECS .. "s) | outgoing hook=" .. Rec.hook)
 	if recBtn then recBtn.Text = "Recording... tap to stop" end
-	Status.set("Recording " .. REC_SECS .. "s - attack, eat, drink, rest, get grabbed NOW")
+	if Rec.hook == "none" then
+		Status.set("Recording (no outgoing hook on this executor: only incoming/UI/stats)")
+	else
+		Status.set("Recording " .. REC_SECS .. "s - attack, eat, drink, rest, get grabbed NOW")
+	end
 end
 
 ---------------- UI library ----------------
@@ -1614,7 +1565,7 @@ local function mkPage(name)
 	sf.Visible = false
 	sf.Parent = main
 	local l = Instance.new("UIListLayout")
-	l.Padding = UDim.new(0, 5)
+	l.Padding = UDim.new(0, 6)
 	l.SortOrder = Enum.SortOrder.LayoutOrder
 	l.Parent = sf
 	pages[name] = sf
@@ -1643,14 +1594,15 @@ for i, n in ipairs(TABS) do
 	tabBtns[n] = b
 end
 
-local CG = nil
+-- PAGE = the tab being built, CG = the group (card) rows are added to
+local PAGE, CG = nil, nil
 local function group(title)
 	local f = Instance.new("Frame")
-	f.Size = UDim2.new(1, 0, 0, 0)
+	f.Size = UDim2.new(1, -4, 0, 0)
 	f.AutomaticSize = Enum.AutomaticSize.Y
 	f.BackgroundColor3 = Color3.fromRGB(28, 28, 36)
 	f.BorderSizePixel = 0
-	f.Parent = CG
+	f.Parent = PAGE
 	corner(f, 6)
 	local tl = Instance.new("TextLabel")
 	tl.Size = UDim2.new(1, -10, 0, 15)
@@ -1725,7 +1677,7 @@ local function toggle(key, text, cb)
 	paint()
 end
 
-local function stepper(key, text, mn, mx, step)
+local function stepper(key, text, mn, mx, step, cb)
 	local r = rowH(30)
 	local l = Instance.new("TextLabel")
 	l.Size = UDim2.new(1, -122, 1, 0)
@@ -1767,6 +1719,7 @@ local function stepper(key, text, mn, mx, step)
 		v = math.max(mn, math.min(mx, math.floor(v / step + 0.5) * step))
 		Cfg[key] = v
 		val.Text = (step < 1) and string.format("%.2f", v) or tostring(math.floor(v))
+		if cb then pcall(cb, v) end
 	end
 	minus.MouseButton1Click:Connect(function() set(Cfg[key] - step) end)
 	plus.MouseButton1Click:Connect(function() set(Cfg[key] + step) end)
@@ -1792,7 +1745,7 @@ local function button(text, fn, col)
 end
 
 local function note(text, h)
-	local r = rowH(h or 40)
+	local r = rowH(h or 44)
 	local l = Instance.new("TextLabel")
 	l.Size = UDim2.new(1, -10, 1, 0)
 	l.Position = UDim2.new(0, 5, 0, 0)
@@ -1809,7 +1762,7 @@ end
 
 ---------------- tabs build ----------------
 do -- Main
-	CG = pages.Main
+	PAGE = pages.Main
 	group("Movement")
 	toggle("Fly", "Fly (capped speed)", function(on)
 		flyPad.Visible = on
@@ -1819,8 +1772,7 @@ do -- Main
 	toggle("CapLegit", "Cap to legit speed", nil)
 
 	group("Travel")
-	local zoneBtn
-	zoneBtn = button("Zone: (tap to load/next)", function(b)
+	button("Zone: (tap to load/next)", function(b)
 		if #Zones.list == 0 then refreshZones() else Zones.idx = (Zones.idx % #Zones.list) + 1 end
 		if Zones.idx > #Zones.list then Zones.idx = 1 end
 		b.Text = (#Zones.list > 0) and ("Zone: " .. Zones.list[Zones.idx].name .. " (tap=next)") or "Zone: none found"
@@ -1858,20 +1810,20 @@ do -- Main
 	stepper("StopWater", "Stop when Water %", 50, 100, 5)
 	stepper("RestBelow", "Rest below (Stamina %)", 5, 60, 5)
 	stepper("StopRest", "Stop Rest at %", 60, 100, 5)
-	note("v3.3 uses the game's REAL flows from your spy report: carcass carrying for food, Drinking substate for water, rest states for stamina. Stand next to food/water while testing.")
+	note("Built from the remote NAMES in your spy report; the real argument shapes are unverified. Stand next to food/water while testing and send me a Record log if it does nothing.", 60)
 end
 
 do -- Combat
-	CG = pages.Combat
-	group("Kill Aura (real remote)")
-	note("Confirmed from the game's own code: AttackHandlerRemoteEvent(target Humanoid) deals the damage. Pounce adds SpecialAttackRemoteEvent_PounceAttack(hum, real bone). No buttons, no clicks.", 60)
+	PAGE = pages.Combat
+	group("Kill Aura")
+	note("Fires the game's own AttackHandlerRemoteEvent(target Humanoid). The server re-checks reach and hits, so it may do nothing. Range is capped at 25. Not verified.", 62)
 	toggle("KillAura", "Kill Aura")
 	toggle("KASpecial", "Add Special (Pounce)")
-	toggle("KASound", "Attack sounds (effects)")
+	toggle("KASound", "Attack sounds (guessed args)")
 	toggle("KAFace", "Face target while attacking")
 	toggle("KAFriends", "Skip friends")
 	toggle("KAPlayersOnly", "Players only")
-	stepper("KARange", "KA range", 4, 40, 2)
+	stepper("KARange", "KA range", 4, 25, 1)
 	stepper("KARate", "KA delay (s)", 0.3, 2, 0.05)
 
 	group("Infinite Stats")
@@ -1880,15 +1832,15 @@ do -- Combat
 	toggle("InfFood", "Infinite Food")
 	toggle("InfWater", "Infinite Water")
 	toggle("InfServerSave", "Server Save (official, risky)")
-	note("Freezes your attributes every frame + optionally saves 100 via the game's own SaveCharacterStatsRemoteEvent every 15s. Keep ServerSave OFF normally.", 48)
+	note("Holds your attributes at 100 on your screen every frame. Server Save also sends 100 through the game's own save remote every 15s - keep it OFF normally.", 60)
 
 	group("Anti-Grab")
-	toggle("AntiGrab", "Auto Anti-Grab Escape")
-	note("When a dino grabs you and the escape circle appears, AntiGrab presses it constantly (signals + real clicks) until you break free.")
+	toggle("AntiGrab", "Auto Anti-Grab Escape", function() AG.base = nil AG.cache = {} end)
+	note("Turn it on BEFORE you get grabbed. It presses escape-style buttons that appear afterwards and ignores buttons that were already on screen.", 60)
 end
 
 do -- Visuals
-	CG = pages.Visuals
+	PAGE = pages.Visuals
 	group("Player ESP")
 	toggle("ESP", "Enable ESP")
 	toggle("Chams", "Chams")
@@ -1943,9 +1895,7 @@ local function loadCfg(silent)
 	end
 	for k, def in pairs(DEFAULTS) do
 		local v = data[k]
-		if type(def) == "table" then
-			if type(v) == "table" and setters[k] then setters[k](v) end
-		elseif type(v) == type(def) and setters[k] then
+		if type(def) ~= "table" and type(v) == type(def) and setters[k] then
 			if RISKY[k] then v = false end
 			setters[k](v)
 		end
@@ -1967,6 +1917,8 @@ local function unload()
 	if not alive then return end
 	alive = false
 	Rec.on = false
+	env.__DinoRecFn = nil
+	for _, c in ipairs(Rec.inConns) do pcall(function() c:Disconnect() end) end
 	panic()
 	Cfg.Fullbright, Cfg.NoFog, Cfg.FarZoom, Cfg.CustomFOV = false, false, false, false
 	pcall(applyVisuals)
@@ -2004,7 +1956,7 @@ local function dumpAll()
 	for _, e in ipairs(listButtons()) do
 		local b = e.btn
 		local sg = b:FindFirstAncestorOfClass("ScreenGui")
-		lines[#lines + 1] = string.format("%s | name=%s text=%q pos=(%d,%d) size=(%d,%d)", sg and sg.Name or "?",
+		lines[#lines + 1] = string.format("%s | name=%s text=%q pos=(%.0f,%.0f) size=(%.0f,%.0f)", sg and sg.Name or "?",
 			e.name, e.text, b.AbsolutePosition.X, b.AbsolutePosition.Y, b.AbsoluteSize.X, b.AbsoluteSize.Y)
 	end
 
@@ -2012,7 +1964,7 @@ local function dumpAll()
 	local root = rootOf(myModel())
 	n = 0
 	treeWalk(workspace, 30000, 12, function(c)
-		if n >= 250 then return end
+		if n >= 250 then return true end
 		if c:IsA("ProximityPrompt") and c.Enabled then
 			local par = c.Parent
 			if par then
@@ -2048,22 +2000,21 @@ local function dumpAll()
 end
 
 do -- Settings
-	CG = pages.Settings
+	PAGE = pages.Settings
 	group("Config")
 	button("Save config", saveCfg)
 	button("Load config", function() loadCfg(false) end)
-	note("Risky toggles (KA, Fly, Inf Stats, autos) are never auto-enabled on load.")
+	note("Risky toggles (KA, Fly, Inf Stats, autos) are never auto-enabled on load.", 36)
 
 	group("Interface")
-	stepper("UIScale", "UI Scale", 0.6, 1.4, 0.1)
-	setters.UIScale = function(v)
-		Cfg.UIScale = math.max(0.6, math.min(1.4, v))
-		uiScale.Scale = Cfg.UIScale
-	end
-	note("Show/hide: tap the DL button (or RightShift on PC). The menu never opens by itself.")
+	stepper("UIScale", "UI Scale", 0.6, 1.4, 0.1, function(v) uiScale.Scale = v end)
+	note("Show/hide: tap the DL button (or RightShift on PC). The menu never opens by itself.", 36)
 
 	group("Tools")
-	button("Dump Everything (copy)", dumpAll)
+	button("Dump Everything (copy)", function()
+		Status.set("dumping...")
+		task.spawn(function() pcall(dumpAll) end)
+	end)
 	recBtn = button("Record 60s (auto copy)", recStart)
 	button("PANIC: risky features off", function()
 		panic()
@@ -2071,11 +2022,11 @@ do -- Settings
 	end, Color3.fromRGB(150, 60, 60))
 	button("Unload Hub", unload, Color3.fromRGB(110, 50, 50))
 	note("Dump Everything: remotes + UI buttons + prompts + stats in ONE text, copied automatically.", 40)
-	note("Record 60s: spy while you play. Attack, eat, drink, rest, get grabbed - everything is logged then auto-copied. Tap again to stop early.", 52)
+	note("Record 60s: installs the outgoing-call hook only now. Attack, eat, drink, rest, get grabbed while it runs; the log is auto-copied. Tap again to stop early. If the game crashes on this button, do not use it on this executor.", 76)
 	local function y(v) return (typeof(v) == "function") and "Y" or "n" end
 	note("Executor: firesignal " .. y(firesignal) .. " | fireprompt " .. y(fireproximityprompt) .. " | getconnections "
-		.. y(getconnections) .. " | gethui " .. y(gethui) .. " | writefile " .. y(writefile) .. " | VIM " .. ((VIM and "Y") or "n"), 40)
-	note("v" .. VERSION .. " - Use at your own risk: nothing here is undetectable.")
+		.. y(getconnections) .. " | gethui " .. y(gethui) .. " | writefile " .. y(writefile) .. " | VIM " .. ((VIM and "Y") or "n"), 44)
+	note("v" .. VERSION .. " - Use at your own risk: nothing here is undetectable.", 30)
 end
 
 ---------------- loops ----------------
@@ -2093,7 +2044,17 @@ loop(0.4, espTick)
 loop(0.5, applyVisuals)
 loop(0.7, survTick)
 loop(1, function() if Cfg.AutoPickup then pickupTick() end end)
-loop(2, function() if Cfg.AutoQuest then claimAll() end end)
+
+-- Auto Quest: once per 60 seconds
+do
+	local nextClaim = 0
+	loop(2, function()
+		if Cfg.AutoQuest and os.clock() >= nextClaim then
+			nextClaim = os.clock() + 60
+			claimAll()
+		end
+	end)
+end
 
 track(RS.Stepped:Connect(function()
 	if Cfg.InfStamina or Cfg.InfOxygen or Cfg.InfFood or Cfg.InfWater or Cfg.InfServerSave then
@@ -2114,7 +2075,7 @@ end)
 task.spawn(function()
 	while alive do
 		if Cfg.AntiGrab then pcall(antiGrabTick) end
-		task.wait(0.07)
+		task.wait(0.08)
 	end
 end)
 
@@ -2122,9 +2083,8 @@ task.spawn(function()
 	while alive do
 		if Rec.on then
 			pcall(recAttrTick)
-			if os.clock() - Rec.lastUi > 0.5 then Rec.lastUi = os.clock() pcall(recUiTick) end
-			if os.clock() - Rec.lastPrompt > 1.2 then Rec.lastPrompt = os.clock() pcall(recPromptTick) end
-			if os.clock() - Rec.lastDiscover > 5 then Rec.lastDiscover = os.clock() pcall(recDiscover) end
+			if os.clock() - Rec.lastUi > 0.8 then Rec.lastUi = os.clock() pcall(recUiTick) end
+			if os.clock() - Rec.lastPrompt > 3 then Rec.lastPrompt = os.clock() pcall(recPromptTick) end
 			local left = Rec.deadline - os.clock()
 			if left <= 0 then
 				recFinish(false)
@@ -2138,14 +2098,11 @@ task.spawn(function()
 end)
 
 ---------------- boot ----------------
-watchBone()
-watchChar()
-recDiscover()
 showTab("Main")
 loadCfg(true)
 Status.set("v" .. VERSION .. " ready - tap DL to open")
-print(("[DinoHub v%s] loaded | KA bone=%s | recorder outMode=%s | firesignal=%s fireprompt=%s gethui=%s writefile=%s VIM=%s"):format(
-	VERSION, KA.bone, Rec.outMode,
+print(("[DinoHub v%s] loaded | firesignal=%s fireprompt=%s gethui=%s writefile=%s VIM=%s | no hooks installed"):format(
+	VERSION,
 	tostring(typeof(firesignal) == "function"),
 	tostring(typeof(fireproximityprompt) == "function"),
 	tostring(typeof(gethui) == "function"),
