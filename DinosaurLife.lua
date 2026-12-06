@@ -1,16 +1,14 @@
 --[[=========================================================
-  DinoLife Hub v4.0 | Dinosaur Life | place 75541741887441
+  DinoLife Hub v4.1 | Dinosaur Life | place 75541741887441
   COMPLETE build -> replace the whole file with this.
 
-  v4.0 Green Timing Escape:
-   - Detects the shrinking ring / green timing window on the
-     Pounce / Latch "Tap" QTE instead of blind spam tapping.
-   - Checks UI element colors (green channel dominance + size)
-     and escape/Tap buttons, then fires signals + VIM click
-     right in the green window with a clean cooldown.
+  v4.1 Fix:
+   - Fixes "Touch is not a valid member of Enum.UserInputType"
+     in isPress() with safe Enum check so tapping DL opens the
+     menu reliably.
 =========================================================]]
 
-local VERSION = "4.0"
+local VERSION = "4.1"
 
 local Players = game:GetService("Players")
 local RS = game:GetService("RunService")
@@ -906,7 +904,6 @@ local function antiGrabTick()
 		AG.greenReady = greenReady
 	end
 
-	-- Press only when green ring/indicator is active (or on rising edge) with 0.28s cooldown
 	local canPress = AG.greenReady and (not AG.wasGreen or (os.clock() - AG.lastTap > 0.28))
 	AG.wasGreen = AG.greenReady
 
@@ -1099,12 +1096,12 @@ do
 		c.CornerRadius = UDim.new(0, 10)
 		c.Parent = b
 		b.InputBegan:Connect(function(i)
-			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or tostring(i.UserInputType):find("Touch") then
 				Move[key] = true
 			end
 		end)
 		b.InputEnded:Connect(function(i)
-			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or tostring(i.UserInputType):find("Touch") then
 				Move[key] = false
 			end
 		end)
@@ -1835,7 +1832,12 @@ local function corner(p, r)
 end
 
 local function isPress(i)
-	return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType.Touch
+	if not i or not i.UserInputType then return false end
+	if i.UserInputType == Enum.UserInputType.MouseButton1 then return true end
+	local ok, touchEnum = pcall(function()
+		return Enum.UserInputType.Touch
+	end)
+	return ok and touchEnum and i.UserInputType == touchEnum or false
 end
 
 local function makeDraggable(handle, target, onTap)
@@ -2178,7 +2180,7 @@ local function stepper(key, text, mn, mx, step, cb)
 		end
 	end)
 	track(UIS.InputChanged:Connect(function(i)
-		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or tostring(i.UserInputType):find("Touch")) then
 			fromX(i.Position.X)
 		end
 	end))
@@ -2295,7 +2297,7 @@ do -- Combat
 	toggle("KAPlayersOnly", "Players only")
 	stepper("KARange", "KA range (max 70)", 4, 70, 1)
 	stepper("KARate", "KA delay (s)", 0.3, 2, 0.05)
-	note("v4.0: after your Special Attack the game locks your movement for 3-4s - the hub clears that lock instantly and restores WalkSpeed/JumpPower.", 44)
+	note("v4.1: after your Special Attack the game locks your movement for 3-4s - the hub clears that lock instantly and restores WalkSpeed/JumpPower.", 44)
 
 	group("Attack Mode")
 	local modeBtn
@@ -2552,7 +2554,7 @@ do -- Visuals
 	toggle("Tracers", "Tracers")
 	stepper("ESPDist", "ESP distance (max 5000)", 100, 5000, 100)
 	stepper("ESPTextSize", "ESP text size", 10, 24, 1)
-	note("v4.0: distance cap raised to 5000 studs. Huge distances draw many billboards - lower it on weak devices.", 36)
+	note("v4.1: distance cap raised to 5000 studs. Huge distances draw many billboards - lower it on weak devices.", 36)
 
 	group("World ESP")
 	toggle("WorldESP", "Enable World ESP")
