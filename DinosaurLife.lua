@@ -191,7 +191,7 @@ local function isFriend(name)
 end
 
 ---------------- movement restore (instant after special / grab) ----------------
-local MoveFix = { until = 0, ws = 16, jp = 50 }
+local MoveFix = { untilT = 0, ws = 16, jp = 50 }
 local ATTRIB_LOCKS = { "MovementDisabled", "MovementLocked", "Frozen" }
 
 local function captureBase()
@@ -613,7 +613,7 @@ local function killAuraTick()
 			if pcall(sp.FireServer, sp, best.hum, bone) then
 				fired = fired + 1
 				AG.attackerUntil = os.clock() + 2.5
-				MoveFix.until = os.clock() + 2.5
+				MoveFix.untilT = os.clock() + 2.5
 				restoreMovement(false)
 				task.delay(0.1, function() restoreMovement(true) end)
 				task.delay(0.5, function()
@@ -2467,8 +2467,8 @@ end)
 task.spawn(function()
 	while alive do
 		pcall(captureBase)
-		if os.clock() < MoveFix.until + 0.5 then
-			pcall(restoreMovement, os.clock() < MoveFix.until)
+		if os.clock() < MoveFix.untilT + 0.5 then
+			pcall(restoreMovement, os.clock() < MoveFix.untilT)
 		else
 			pcall(restoreMovement, false)
 		end
