@@ -1,16 +1,27 @@
 --[[=========================================================
-  DinoLife Hub v3.6 | Dinosaur Life | place 75541741887441
-  v3.6 = v3.5 +:
-   - Kill Aura: range raised to 100 (was capped at 25; the 24/25 bug was the
-     hard clamp colliding with the server re-check. Far targets still need the
-     server to accept them - if 25 doesn't damage, the server cap is real).
-   - Kill Aura MODE button: M1 only / Special only / M1+Special.
-   - Kill Aura WHITELIST: add player names the aura will NEVER attack.
-   - Anti-Grab: after you escape, if you still can't move it force-clears
-     MovementDisabled (char + humanoid) and a stuck WalkSpeed=0 every tick.
+  DinoLife Hub v3.9 | Dinosaur Life | place 75541741887441
+  COMPLETE build -> replace the whole file with this.
+
+  v3.9 CHANGES (this stage only, everything else untouched):
+   - Whitelist search is now INSTANT: as you type the first 1-3
+     letters, matching players appear in a dropdown list right
+     under the box (no search button). Tap a name to fill the box,
+     then press ADD. Up to 8 matches from Players in the server.
+
+  (kept exactly from v3.8:)
+   - Sliders on every numeric control (- / + + drag bar in sync).
+   - Kill Aura max range 70 | ESP max distance 5000.
+   - Instant movement restore after Special Attack / after grab.
+   - Escape = SIGNALS ONLY; AntiGrab never runs while YOU attack.
+   - Everything else: fly, travel, auto eat/water/rest, quests,
+     pickup, inf stats, ESP, recorder, dump, save/load, panic.
+
+  VERSION 3.9 -> header + status bar + console.
+  If you do NOT see v3.9, Delta cached the old file (use ?v=3.9).
+  Risky toggles are never auto-enabled from a saved config.
 =========================================================]]
 
-local VERSION = "3.6"
+local VERSION = "3.9"
 
 local Players = game:GetService("Players")
 local RS = game:GetService("RunService")
@@ -65,7 +76,7 @@ local setters = {}
 
 -- Kill Aura attack modes: 1 = M1 only, 2 = Special only, 3 = M1+Special
 local KA_MODES = { "M1", "Special", "M1+Special" }
-local KAWhitelist = {} -- names the aura will NEVER attack
+local KAWhitelist = {}
 
 local LEGIT_SPEED = 32
 
@@ -178,6 +189,99 @@ local function isFriend(name)
 	friendCache[name] = r
 	return r
 end
+
+---------------- movement restore (instant after special / grab) ----------------
+local MoveFix = { until = 0, ws = 16, jp = 50 }
+local ATTRIB_LOCKS = { "MovementDisabled", "MovementLocked", "Frozen" }
+
+local function captureBase()
+	local m = myModel()
+	if not m then return end
+	local hum = m:FindFirstChildOfClass("Humanoid")
+	if not hum then return end
+	local ok1, ws = pcall(function() return hum.WalkSpeed end)
+	local ok2, jp = pcall(function() return hum.JumpPower end)
+	if ok1 and ws > 0 and ws < 200 then MoveFix.ws = ws end
+	if ok2 and jp > 0 and jp < 400 then MoveFix.jp = jp end
+end
+
+local function restoreMovement(deep)
+	local m = myModel()
+	if not m then return false end
+	local fixed = false
+	local function clearLocks(o)
+		for _, an in ipairs(ATTRIB_LOCKS) do
+			local ok, v = pcall(function() return o:GetAttribute(an) end)
+			if ok and v == true then
+				pcall(function() o:SetAttribute(an, false) end)
+				fixed = true
+			end
+		end
+	end
+	if deep then
+		clearLocks(m)
+		for _, c in ipairs(m:GetChildren()) do clearLocks(c) end
+	end
+	local hum = m:FindFirstChildOfClass("Humanoid")
+	if hum then
+		if deep then clearLocks(hum) end
+		local trying = (hum.MoveDirection and hum.MoveDirection.Magnitude or 0) > 0.1
+		local okW, ws = pcall(function() return hum.WalkSpeed end)
+		local okJ, jp = pcall(function() return hum.JumpPower end)
+		if okW and ws <= 0 and (deep or trying) then
+			pcall(function() hum.WalkSpeed = MoveFix.ws end)
+			fixed = true
+		end
+		if okJ and jp <= 0 and (deep or trying) then
+			pcall(function() hum.JumpPower = MoveFix.jp end)
+			fixed = true
+		end
+		local st = hum:GetState()
+		if st == Enum.HumanoidStateType.Seated or st == Enum.HumanoidStateType.Physics
+			or st == Enum.HumanoidStateType.FallingDown or st == Enum.HumanoidStateType.Ragdoll
+			or st == Enum.HumanoidStateType.GettingUp then
+			if deep or trying then
+				pcall(function() hum.Sit = false end)
+				pcall(function() hum:ChangeState(Enum.HumanoidStateType.RunningNoPhysics) end)
+				pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
+				fixed = true
+			end
+		end
+		local okP, ps = pcall(function() return hum.PlatformStand end)
+		if okP and ps == true then
+			pcall(function() hum.PlatformStand = false end)
+			fixed = true
+		end
+	end
+	if deep then
+		local function foreign(o)
+			return o and o.Parent and (o.Parent ~= m and not o:IsDescendantOf(m))
+		end
+		for _, c in ipairs(m:GetDescendants()) do
+			if c:IsA("Weld") or c:IsA("ManualWeld") or c:IsA("Glue") then
+				if foreign(c.Part0) or foreign(c.Part1) then
+					pcall(function() c:Destroy() end)
+					fixed = true
+				end
+			elseif c:IsA("WeldConstraint") then
+				if foreign(c.Part0) or foreign(c.Part1) then
+					pcall(function() c:Destroy() end)
+					fixed = true
+				end
+			elseif c:IsA("AlignPosition") or c:IsA("AlignOrientation") then
+				local a0, a1 = c.Attachment0, c.Attachment1
+				if (a0 and a0.Parent and not a0:IsDescendantOf(m)) or (a1 and a1.Parent and not a1:IsDescendantOf(m)) then
+					pcall(function() c:Destroy() end)
+					fixed = true
+				end
+			end
+		end
+	end
+	return fixed
+end
+
+---------------- anti grab state (shared with KA) ----------------
+local AG = { cache = {}, cacheT = -100, lastMsg = 0, presses = 0, since = nil, who = nil, attackerUntil = 0, lastDeep = -100 }
 
 ---------------- GUI roots ----------------
 local container
@@ -405,7 +509,6 @@ local function faceTarget(pos)
 	root.CFrame = CFrame.lookAt(root.Position, look)
 end
 
--- whitelist: name (case-insensitive) the aura will never attack
 local function whitelisted(name)
 	if not Cfg.KAUseWhitelist then return false end
 	local n = tostring(name):lower()
@@ -477,7 +580,7 @@ end
 local function killAuraTick()
 	local root = rootOf(myModel())
 	if not root then kaStatus("KA: no character") return end
-	local range = math.min(Cfg.KARange, 100)
+	local range = math.min(Cfg.KARange, 70)
 	local best, bestD = nearestKA(root, range)
 	if not best then kaStatus("KA: nobody in range " .. range) return end
 	if Cfg.KAFace then pcall(faceTarget, best.root.Position) end
@@ -503,13 +606,20 @@ local function killAuraTick()
 
 	-- Special (pounce / pin)
 	if mode == 2 or mode == 3 then
-		if Cfg.KASound then attackSound("SpecialAttackSound") end
 		local sp = findRemote(REM_ATTACK_SPECIAL)
 		if sp and sp.Parent then
 			local bone = boneOf(best.model, root)
+			if Cfg.KASound then attackSound("SpecialAttackSound") end
 			if pcall(sp.FireServer, sp, best.hum, bone) then
 				fired = fired + 1
-				task.delay(0.5, function() pcall(sp.FireServer, sp, "Cancel") end)
+				AG.attackerUntil = os.clock() + 2.5
+				MoveFix.until = os.clock() + 2.5
+				restoreMovement(false)
+				task.delay(0.1, function() restoreMovement(true) end)
+				task.delay(0.5, function()
+					restoreMovement(true)
+					pcall(sp.FireServer, sp, "Cancel")
+				end)
 			end
 		end
 	end
@@ -518,11 +628,6 @@ local function killAuraTick()
 end
 
 ---------------- anti grab ----------------
--- Detection: IsWeldedToPlayer = true, NetworkOwnerPlayerName = <grabber>.
--- v3.6: some games leave MovementDisabled=true (char/humanoid) and/or WalkSpeed=0
--- AFTER the escape, so you can't move. We force-clear it every tick.
-local AG = { cache = {}, cacheT = -100, lastVim = 0, lastMsg = 0, presses = 0, since = nil, lastFixMsg = -100 }
-
 local function grabState()
 	local m = myModel()
 	if m and m:GetAttribute("IsWeldedToPlayer") == true then
@@ -531,47 +636,35 @@ local function grabState()
 	return false, nil
 end
 
-local function restoreMovement()
-	local m = myModel()
-	if not m then return false end
-	local fixed = false
-	if m:GetAttribute("MovementDisabled") == true then
-		pcall(function() m:SetAttribute("MovementDisabled", false) end)
-		fixed = true
-	end
-	local hum = m:FindFirstChildOfClass("Humanoid")
-	if hum then
-		if hum:GetAttribute("MovementDisabled") == true then
-			pcall(function() hum:SetAttribute("MovementDisabled", false) end)
-			fixed = true
-		end
-		if hum.WalkSpeed == 0 then
-			pcall(function() hum.WalkSpeed = 16 end)
-			fixed = true
-		end
-		-- unstick from any Seated/Physics state left over from the grab
-		if hum:GetState() == Enum.HumanoidStateType.Seated or hum:GetState() == Enum.HumanoidStateType.Physics then
-			pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
-			fixed = true
-		end
-	end
-	if fixed and os.clock() - AG.lastFixMsg > 3 then
-		AG.lastFixMsg = os.clock()
-		Status.set("AntiGrab: restored movement after grab")
-	end
-	return fixed
-end
-
 local function antiGrabTick()
-	-- v3.6: always try to restore movement (even right after escaping)
-	restoreMovement()
+	if os.clock() < AG.attackerUntil then return end
 
 	local grabbed, who = grabState()
-	if not grabbed then AG.since = nil return end
+
+	if not grabbed and AG.since then
+		AG.since = nil
+		restoreMovement(true)
+		task.delay(0.15, function() restoreMovement(true) end)
+		task.delay(0.4, function() restoreMovement(true) end)
+		Status.set("AntiGrab: escaped by " .. (AG.who or "?") .. " - movement restored")
+		AG.who = nil
+		return
+	end
+	if not grabbed then return end
+
 	if not AG.since then
 		AG.since = os.clock()
-		Status.set("GRABBED by " .. who .. " - looking for an escape button")
+		AG.who = who
+		Status.set("GRABBED by " .. who .. " - pressing the escape button (signals only)")
 	end
+
+	if os.clock() - AG.lastDeep > 0.4 then
+		AG.lastDeep = os.clock()
+		restoreMovement(true)
+	else
+		restoreMovement(false)
+	end
+
 	if os.clock() - AG.cacheT > 0.6 then
 		AG.cacheT = os.clock()
 		local out = {}
@@ -580,25 +673,22 @@ local function antiGrabTick()
 		end
 		AG.cache = out
 	end
+
 	local pressed = false
 	for _, e in ipairs(AG.cache) do
 		local b = e.btn
 		if b.Parent and visibleChain(b) then
-			pressed = true
-			pressSignals(b)
-			if VIM and os.clock() - AG.lastVim > 0.25 then
-				AG.lastVim = os.clock()
-				vimClick(b)
-			end
+			if pressSignals(b) then pressed = true end
 			AG.presses = AG.presses + 1
 		end
 	end
+
 	if os.clock() - AG.lastMsg > 3 then
 		AG.lastMsg = os.clock()
 		if pressed then
-			Status.set("AntiGrab: pressing escape (" .. AG.presses .. ") grabbed by " .. who)
+			Status.set("AntiGrab: pressing escape (" .. AG.presses .. ") - grabbed by " .. who)
 		else
-			Status.set("GRABBED by " .. who .. " - no escape button found: use Record 60s while grabbed")
+			Status.set("GRABBED by " .. who .. " - no escape button found yet: use Record 60s while grabbed")
 		end
 	end
 end
@@ -1729,11 +1819,13 @@ local function toggle(key, text, cb)
 	paint()
 end
 
+-- numeric control with - / + buttons AND a draggable slider (in sync)
 local function stepper(key, text, mn, mx, step, cb)
-	local r = rowH(30)
+	local r = rowH(46)
+
 	local l = Instance.new("TextLabel")
-	l.Size = UDim2.new(1, -122, 1, 0)
-	l.Position = UDim2.new(0, 8, 0, 0)
+	l.Size = UDim2.new(1, -122, 0, 16)
+	l.Position = UDim2.new(0, 8, 0, 3)
 	l.BackgroundTransparency = 1
 	l.Text = text
 	l.TextColor3 = TXT
@@ -1742,41 +1834,124 @@ local function stepper(key, text, mn, mx, step, cb)
 	l.TextXAlignment = Enum.TextXAlignment.Left
 	l.TextTruncate = Enum.TextTruncate.AtEnd
 	l.Parent = r
+
 	local function mk(txt, x)
 		local b = Instance.new("TextButton")
-		b.Size = UDim2.fromOffset(26, 22)
-		b.Position = UDim2.new(1, x, 0.5, -11)
+		b.Size = UDim2.fromOffset(26, 20)
+		b.Position = UDim2.new(1, x, 0, 1)
 		b.BackgroundColor3 = OFFC
 		b.BorderSizePixel = 0
 		b.Text = txt
 		b.TextColor3 = Color3.new(1, 1, 1)
 		b.Font = Enum.Font.GothamBold
 		b.TextSize = 14
+		b.ZIndex = 6
 		b.Parent = r
 		corner(b, 5)
 		return b
 	end
 	local minus = mk("-", -116)
 	local plus = mk("+", -30)
+
 	local val = Instance.new("TextLabel")
-	val.Size = UDim2.fromOffset(54, 22)
-	val.Position = UDim2.new(1, -88, 0.5, -11)
+	val.Size = UDim2.fromOffset(54, 20)
+	val.Position = UDim2.new(1, -88, 0, 1)
 	val.BackgroundTransparency = 1
 	val.TextColor3 = Color3.fromRGB(200, 230, 200)
 	val.Font = Enum.Font.Code
 	val.TextSize = 12
 	val.TextXAlignment = Enum.TextXAlignment.Center
+	val.ZIndex = 6
 	val.Parent = r
-	local function set(v)
+
+	local track_ = Instance.new("Frame")
+	track_.Size = UDim2.new(1, -16, 0, 8)
+	track_.Position = UDim2.new(0, 8, 0, 29)
+	track_.BackgroundColor3 = OFFC
+	track_.BorderSizePixel = 0
+	track_.ZIndex = 2
+	track_.Parent = r
+	corner(track_, 4)
+
+	local fill = Instance.new("Frame")
+	fill.Size = UDim2.new(0, 0, 1, 0)
+	fill.BackgroundColor3 = ACC
+	fill.BorderSizePixel = 0
+	fill.ZIndex = 3
+	fill.Parent = track_
+	corner(fill, 4)
+
+	local knob = Instance.new("Frame")
+	knob.Size = UDim2.fromOffset(14, 14)
+	knob.AnchorPoint = Vector2.new(0.5, 0.5)
+	knob.Position = UDim2.new(0, 0, 0.5, 0)
+	knob.BackgroundColor3 = TXT
+	knob.BorderSizePixel = 0
+	knob.ZIndex = 4
+	knob.Parent = track_
+	corner(knob, 7)
+
+	local hit = Instance.new("TextButton")
+	hit.Size = UDim2.new(1, -8, 0, 30)
+	hit.Position = UDim2.new(0, 4, 0, 14)
+	hit.BackgroundTransparency = 1
+	hit.Text = ""
+	hit.ZIndex = 5
+	hit.Parent = r
+
+	local function paint()
+		local v = Cfg[key]
+		local rel = (mn == mx) and 0 or math.clamp((v - mn) / (mx - mn), 0, 1)
+		fill.Size = UDim2.new(rel, 0, 1, 0)
+		knob.Position = UDim2.new(rel, 0, 0.5, 0)
+	end
+
+	local function set(v, fire)
 		v = math.max(mn, math.min(mx, math.floor(v / step + 0.5) * step))
 		Cfg[key] = v
 		val.Text = (step < 1) and string.format("%.2f", v) or tostring(math.floor(v))
-		if cb then pcall(cb, v) end
+		paint()
+		if fire and cb then pcall(cb, v) end
 	end
-	minus.MouseButton1Click:Connect(function() set(Cfg[key] - step) end)
-	plus.MouseButton1Click:Connect(function() set(Cfg[key] + step) end)
-	setters[key] = set
-	set(Cfg[key])
+
+	local function fromX(x)
+		local ax = track_.AbsolutePosition.X
+		local aw = math.max(1, track_.AbsoluteSize.X)
+		local rel = math.clamp((x - ax) / aw, 0, 1)
+		set(mn + rel * (mx - mn), true)
+	end
+
+	local function sfOf(obj)
+		return obj:FindFirstAncestorOfClass("ScrollingFrame")
+	end
+
+	local dragging = false
+	hit.InputBegan:Connect(function(i)
+		if isPress(i) then
+			dragging = true
+			local sf = sfOf(r)
+			if sf then sf.ScrollingEnabled = false end
+			fromX(i.Position.X)
+		end
+	end)
+	track(UIS.InputChanged:Connect(function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+			fromX(i.Position.X)
+		end
+	end))
+	track(UIS.InputEnded:Connect(function(i)
+		if dragging and isPress(i) then
+			dragging = false
+			local sf = sfOf(r)
+			if sf then sf.ScrollingEnabled = true end
+		end
+	end))
+
+	minus.MouseButton1Click:Connect(function() set(Cfg[key] - step, true) end)
+	plus.MouseButton1Click:Connect(function() set(Cfg[key] + step, true) end)
+
+	setters[key] = function(v) set(tonumber(v) or Cfg[key], true) end
+	set(Cfg[key], true)
 end
 
 local function button(text, fn, col)
@@ -1868,15 +2043,16 @@ end
 do -- Combat
 	PAGE = pages.Combat
 	group("Kill Aura")
-	note("Remote mode copies your own recorded attack (sound, AttackHandler, hit effect). The server still checks the target is inside your REAL hitbox, so far targets may not take damage - raise the range, but if 25 does nothing the server cap is real. Button mode presses the game's own attack button instead. Not verified.", 96)
+	note("Remote mode copies your own recorded attack (sound, AttackHandler, hit effect). Range goes up to 70 but the server checks the target is inside your REAL hitbox, so faraway targets may not take damage. Button mode presses the game's own attack button instead. Not verified.", 96)
 	toggle("KillAura", "Kill Aura")
 	toggle("KAButton", "Use game's attack BUTTON (mobile)")
 	toggle("KASound", "Mimic game effects (sound/hit)")
 	toggle("KAFace", "Face target while attacking")
 	toggle("KAFriends", "Skip friends")
 	toggle("KAPlayersOnly", "Players only")
-	stepper("KARange", "KA range", 4, 100, 1)
+	stepper("KARange", "KA range (max 70)", 4, 70, 1)
 	stepper("KARate", "KA delay (s)", 0.3, 2, 0.05)
+	note("v3.9: after your Special Attack the game locks your movement for 3-4s - the hub clears that lock instantly and restores WalkSpeed/JumpPower.", 44)
 
 	group("Attack Mode")
 	local modeBtn
@@ -1904,7 +2080,7 @@ do -- Combat
 		box.Position = UDim2.new(0, 6, 0.5, -12)
 		box.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
 		box.TextColor3 = TXT
-		box.PlaceholderText = "Player name..."
+		box.PlaceholderText = "Type to search players..."
 		box.PlaceholderColor3 = Color3.fromRGB(140, 140, 155)
 		box.Text = ""
 		box.Font = Enum.Font.Gotham
@@ -1934,9 +2110,75 @@ do -- Combat
 		clr.TextSize = 11
 		clr.Parent = r
 		corner(clr, 5)
+
+		-- v3.9: INSTANT search: the list updates on every letter you
+		-- type (no search button). Tap a name to pick it, then ADD.
+		local res = Instance.new("Frame")
+		res.Size = UDim2.new(1, 0, 0, 0)
+		res.AutomaticSize = Enum.AutomaticSize.Y
+		res.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
+		res.BorderSizePixel = 0
+		res.Visible = false
+		res.Parent = CG
+		corner(res, 5)
+		local rl = Instance.new("UIListLayout")
+		rl.Padding = UDim.new(0, 2)
+		rl.SortOrder = Enum.SortOrder.LayoutOrder
+		rl.Parent = res
+
+		local function refreshPicks()
+			for _, c in ipairs(res:GetChildren()) do
+				if c:IsA("TextButton") then c:Destroy() end
+			end
+			local q = box.Text:gsub("^%s+", ""):gsub("%s+$", ""):lower()
+			if #q == 0 then
+				res.Visible = false
+				return
+			end
+			local matches, count = {}, 0
+			for _, p in ipairs(Players:GetPlayers()) do
+				if p ~= LP and count < 8 then
+					local nm = p.Name
+					if nm:lower():find(q, 1, true) then
+						count = count + 1
+						matches[#matches + 1] = p
+					end
+				end
+			end
+			res.Visible = #matches > 0
+			for _, p in ipairs(matches) do
+				local pb = Instance.new("TextButton")
+				pb.Size = UDim2.new(1, -4, 0, 22)
+				pb.BackgroundColor3 = ROWC
+				pb.BorderSizePixel = 0
+				pb.Text = p.Name
+				pb.TextColor3 = TXT
+				pb.Font = Enum.Font.Gotham
+				pb.TextSize = 11
+				pb.TextTruncate = Enum.TextTruncate.AtEnd
+				pb.Parent = res
+				corner(pb, 4)
+				pb.MouseButton1Click:Connect(function()
+					box.Text = p.Name
+					res.Visible = false
+				end)
+			end
+		end
+
+		box:GetPropertyChangedSignal("Text"):Connect(refreshPicks)
+		box.FocusLost:Connect(function()
+			task.delay(0.3, function()
+				local focused = false
+				pcall(function() focused = box:IsFocused() end)
+				if not focused then res.Visible = false end
+			end)
+		end)
+
 		add.MouseButton1Click:Connect(function()
 			local n = box.Text:gsub("^%s+", ""):gsub("%s+$", "")
 			if #n > 0 then
+				local exact = Players:FindFirstChild(n)
+				if exact and exact ~= LP then n = exact.Name end
 				for _, w in ipairs(KAWhitelist) do
 					if w:lower() == n:lower() then
 						Status.set("KA whitelist: " .. n .. " already added")
@@ -1945,6 +2187,7 @@ do -- Combat
 				end
 				KAWhitelist[#KAWhitelist + 1] = n
 				box.Text = ""
+				res.Visible = false
 				Status.set("KA whitelist: added " .. n .. " (" .. #KAWhitelist .. " total)")
 			end
 		end)
@@ -1954,7 +2197,7 @@ do -- Combat
 			Status.set("KA whitelist cleared (" .. n .. " removed)")
 		end)
 	end
-	note("Whitelist = names the aura will NEVER attack (works for players and animals). Not saved to config.", 30)
+	note("Whitelist = names the aura will NEVER attack. v3.9: type the first 1-3 letters and matching players appear instantly - tap a name then ADD. Not saved to config.", 44)
 
 	group("Infinite Stats")
 	toggle("InfStamina", "Infinite Stamina")
@@ -1966,7 +2209,7 @@ do -- Combat
 
 	group("Anti-Grab")
 	toggle("AntiGrab", "Grab alert + escape buttons", function() AG.cache = {} end)
-	note("Detects when someone grabs you (IsWeldedToPlayer) and presses escape-style buttons if the game shows any. v3.6: after escaping it force-clears MovementDisabled (char + humanoid) and a stuck WalkSpeed=0 so you can move again. The real escape input is not recorded yet: tap Record 60s while grabbed and send me the log.", 88)
+	note("v3.9: escape presses buttons with SIGNALS only (no random mouse/keyboard clicks that ruin movement). It NEVER runs while YOU are the pounce attacker, and the moment you escape, WalkSpeed/Jump/stuck states are restored instantly. Detection = the game's own IsWeldedToPlayer grab flag. If escape still fails, use Record 60s while grabbed and send me the log.", 96)
 end
 
 do -- Visuals
@@ -1979,8 +2222,9 @@ do -- Visuals
 	toggle("ShowHealth", "Show Health")
 	toggle("ShowDist", "Show Distance")
 	toggle("Tracers", "Tracers")
-	stepper("ESPDist", "ESP distance", 100, 2000, 100)
+	stepper("ESPDist", "ESP distance (max 5000)", 100, 5000, 100)
 	stepper("ESPTextSize", "ESP text size", 10, 24, 1)
+	note("v3.9: distance cap raised to 5000 studs. Huge distances draw many billboards - lower it on weak devices.", 36)
 
 	group("World ESP")
 	toggle("WorldESP", "Enable World ESP")
@@ -1988,7 +2232,7 @@ do -- Visuals
 	toggle("WLeaves", "Edible Leaves")
 	toggle("WEggs", "Eggs / Nests")
 	toggle("WZones", "Zone Markers")
-	stepper("WDist", "Max distance", 100, 2000, 100)
+	stepper("WDist", "Max distance (max 5000)", 100, 5000, 100)
 	stepper("WTextSize", "Text size", 10, 24, 1)
 
 	group("Misc Visuals")
@@ -2220,11 +2464,23 @@ task.spawn(function()
 	end
 end)
 
+task.spawn(function()
+	while alive do
+		pcall(captureBase)
+		if os.clock() < MoveFix.until + 0.5 then
+			pcall(restoreMovement, os.clock() < MoveFix.until)
+		else
+			pcall(restoreMovement, false)
+		end
+		task.wait(0.25)
+	end
+end)
+
 ---------------- boot ----------------
 showTab("Main")
 loadCfg(true)
 Status.set("v" .. VERSION .. " ready - tap DL to open")
-print(("[DinoHub v%s] loaded | firesignal=%s fireprompt=%s gethui=%s writefile=%s VIM=%s | no hooks installed"):format(
+print(("[DinoHub v%s] loaded | KA max 70 | ESP max 5000 | sliders=on | whitelist search=instant | moverestore=active | firesignal=%s fireprompt=%s gethui=%s writefile=%s VIM=%s | no hooks installed"):format(
 	VERSION,
 	tostring(typeof(firesignal) == "function"),
 	tostring(typeof(fireproximityprompt) == "function"),
