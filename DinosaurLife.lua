@@ -1,39 +1,16 @@
 --[[=========================================================
-  DinoLife Hub v3.5 | Dinosaur Life | place 75541741887441
-  v3.5 = v3.4 + fixes from your Record/Dump:
-   - ESP / Kill Aura found nobody: the old map walk ran out of budget before reaching players.
-     Players now come from Players:GetPlayers() (no map walk at all).
-   - Buttons / prompts lists were empty for the same reason. Buttons: per-screen budget.
-     Prompts: tracked live through ProximityPromptService (PromptShown / PromptHidden).
-   - Eat / Drink / Rest now use the exact flows you recorded.
-   - Save-stats uses your real character name (CharacterName attribute, e.g. eli1).
-   - Kill Aura copies your recorded attack sequence; optional attack-BUTTON mode.
-   - Grab detection via IsWeldedToPlayer (escape input still unknown).
-  v3.4 fixes: see the list below.
-
-  WHAT WAS FIXED vs v3.3
-   1. Menu groups were nested inside each other (every group went inside the previous one).
-   2. UI Scale +/- changed the number but not the real scale.
-   3. Auto Quest ran every ~2s (not 60s), flickered screens and sent real screen taps.
-   4. Anti-Grab scanned the whole GUI ~14x per second (lag) and also pressed normal buttons.
-   5. A __namecall hook + OnClientEvent on every remote was installed at LOAD time.
-      Now nothing is hooked until you press "Record 60s".
-   6. `part.FireServer = fn` assignments (impossible on Instances) removed;
-      bone / character name are now learned from the Recorder instead.
-   7. Inf Stats froze at the CURRENT value (e.g. 30) instead of full (100).
-   8. Prompt/button matching used substrings: "eat" matched "Seat", "rest" matched "Forest",
-      "lay" matched "Play". Now whole words only.
-   9. Chams highlights were parented INSIDE the animal models (touches the game tree).
-  10. Tap order: real screen taps (VirtualInputManager) are now the LAST fallback.
-  11. Attack-sound remote is OFF by default (its argument shape is a guess).
-  12. Kill Aura range capped at 25 studs (the server re-checks reach).
-
-  STILL UNVERIFIED (never tested inside Roblox): Kill Aura damage, Auto Eat/Water/Rest flows,
-  Anti-Grab escape button. Use "Record 60s" while doing the action and send me the log.
-  Risky toggles are never auto-enabled from a saved config.
+  DinoLife Hub v3.6 | Dinosaur Life | place 75541741887441
+  v3.6 = v3.5 +:
+   - Kill Aura: range raised to 100 (was capped at 25; the 24/25 bug was the
+     hard clamp colliding with the server re-check. Far targets still need the
+     server to accept them - if 25 doesn't damage, the server cap is real).
+   - Kill Aura MODE button: M1 only / Special only / M1+Special.
+   - Kill Aura WHITELIST: add player names the aura will NEVER attack.
+   - Anti-Grab: after you escape, if you still can't move it force-clears
+     MovementDisabled (char + humanoid) and a stuck WalkSpeed=0 every tick.
 =========================================================]]
 
-local VERSION = "3.5"
+local VERSION = "3.6"
 
 local Players = game:GetService("Players")
 local RS = game:GetService("RunService")
@@ -64,8 +41,8 @@ local DEFAULTS = {
 	EatDrinkBelow = 40, StopFood = 90, StopWater = 90, RestBelow = 25, StopRest = 95,
 	AutoQuest = false,
 	AutoPickup = false, PickMeat = true, PickEggs = false, PickupRange = 10,
-	KillAura = false, KASpecial = false, KASound = true, KAButton = false, KARange = 12, KARate = 0.7,
-	KAFriends = true, KAPlayersOnly = false, KAFace = false,
+	KillAura = false, KAMode = 3, KASound = true, KAButton = false, KARange = 12, KARate = 0.7,
+	KAFriends = true, KAPlayersOnly = false, KAUseWhitelist = false, KAFace = false,
 	AntiGrab = false,
 	InfStamina = false, InfOxygen = false, InfFood = false, InfWater = false,
 	InfServerSave = false,
@@ -77,7 +54,7 @@ local DEFAULTS = {
 	Fullbright = false, NoFog = false, CustomFOV = false, FOV = 80, FarZoom = false,
 	UIScale = 1,
 }
-local RISKY = { KillAura = true, KASpecial = true, Fly = true, AntiGrab = true,
+local RISKY = { KillAura = true, Fly = true, AntiGrab = true,
 	InfStamina = true, InfOxygen = true, InfFood = true, InfWater = true, InfServerSave = true,
 	AutoEat = true, AutoWater = true, AutoRest = true, AutoPickup = true, AutoQuest = true }
 local Cfg = {}
@@ -85,6 +62,10 @@ for k, v in pairs(DEFAULTS) do
 	if type(v) == "table" then Cfg[k] = { v[1], v[2], v[3] } else Cfg[k] = v end
 end
 local setters = {}
+
+-- Kill Aura attack modes: 1 = M1 only, 2 = Special only, 3 = M1+Special
+local KA_MODES = { "M1", "Special", "M1+Special" }
+local KAWhitelist = {} -- names the aura will NEVER attack
 
 local LEGIT_SPEED = 32
 
@@ -98,7 +79,6 @@ local REM_SUBSTATE = "AskServerToSetSubStateRemoteFunction"
 local EAT_REMOTES = { "StartEatingCarcassesRemotEvent", "VegetationEatingRemoteEvent", "InsectsEatingRemoteEvent" }
 local REST_SUBS = { "Resting", "Sleeping", "Sitting", "Rest" }
 local DRINK_SUB = "Drinking"
--- words/phrases of an escape prompt (whole words only)
 local GRAB_WORDS = { "grabbed", "escape", "struggle", "mash", "break free", "shake off", "tap to", "bite back", "pinned" }
 
 ---------------- status ----------------
@@ -135,8 +115,6 @@ local function posOf(inst)
 	return bp and bp.Position or nil
 end
 
--- walks a tree, yielding now and then. cb(c) returning true stops the walk.
--- desc(c) (optional) decides whether to go inside c. Only call from a thread that may yield.
 local function treeWalk(root, maxNodes, maxDepth, cb, desc)
 	local nodes, stop = 0, false
 	local function rec(node, depth)
@@ -153,7 +131,6 @@ local function treeWalk(root, maxNodes, maxDepth, cb, desc)
 	return nodes
 end
 
--- "MeatChunk" -> "meat chunk" so whole-word matching works on CamelCase names
 local function norm(s)
 	s = tostring(s or "")
 	s = s:gsub("(%l)(%u)", "%1 %2")
@@ -236,9 +213,6 @@ overlay.ZIndex = 1
 overlay.Parent = gui
 
 ---------------- living animals ----------------
--- No deep tree walk: the map has thousands of parts and the old walk ran out of its node budget
--- before it ever reached the players. Players come from Players:GetPlayers(); NPC animals from
--- the direct children of Workspace and of animal-like folders.
 local liveCache = { t = -100, list = {}, total = 0 }
 local FOLDER_WORDS = { "animal", "dino", "npc", "mob", "creature", "prey", "enemy", "beast" }
 
@@ -308,8 +282,6 @@ local function visibleChain(obj)
 	return true
 end
 
--- visible buttons of the game's own screens. Every ScreenGui gets its OWN node budget
--- (the old single shared budget was used up by Cmdr/Topbar and returned an empty list).
 local SKIP_GUIS = { Cmdr = true, TouchGui = true, ProximityPrompts = true, ModelViewerCameraScreen = true }
 local function listButtons()
 	local out = {}
@@ -338,7 +310,6 @@ local function listButtons()
 	return out
 end
 
--- fire the button's own handlers (no screen touch)
 local function pressSignals(btn)
 	local ok = false
 	if typeof(firesignal) == "function" then
@@ -371,14 +342,11 @@ local function vimClick(btn)
 	return true
 end
 
--- signals first, a real screen tap only if signals are not possible
 local function tapButton(btn)
 	if pressSignals(btn) then return true end
 	return vimClick(btn)
 end
 
--- Proximity prompts: no scanning of the map. The game tells us which prompts you can use right
--- now (PromptShown / PromptHidden). Seen = every prompt that was ever shown to you.
 local PPS = game:GetService("ProximityPromptService")
 local Shown, Seen, SeenCount = {}, {}, 0
 track(PPS.PromptShown:Connect(function(p)
@@ -421,11 +389,6 @@ local function promptMatching(kind, rootPos)
 end
 
 ---------------- kill aura ----------------
--- Sequence copied from your own recording of a normal attack:
---   ReplicateEffectsRemoteEvent("AttackSound", pos, {AnimalType, PartRef=Head, AnimalAge, AnimalName})
---   AttackHandlerRemoteEvent(targetHumanoid)
---   ReplicateEffectsRemoteEvent("AttackHitEffect", pos, {HitSize, HitCFrame, RefPos})
--- The server still re-checks that the target is inside your real hitbox, so far targets do nothing.
 local KA = { bone = "Capsule_Tail 6", lastMsg = "", lastMsgT = -100, btn = nil }
 local function kaStatus(msg)
 	if os.clock() - KA.lastMsgT > 2.5 or KA.lastMsg ~= msg then
@@ -442,11 +405,21 @@ local function faceTarget(pos)
 	root.CFrame = CFrame.lookAt(root.Position, look)
 end
 
+-- whitelist: name (case-insensitive) the aura will never attack
+local function whitelisted(name)
+	if not Cfg.KAUseWhitelist then return false end
+	local n = tostring(name):lower()
+	for _, w in ipairs(KAWhitelist) do
+		if tostring(w):lower() == n then return true end
+	end
+	return false
+end
+
 local function nearestKA(root, range)
 	local best, bestD
 	for _, e in ipairs(livingScan()) do
 		local ok = e.isPlayer or not Cfg.KAPlayersOnly
-		if ok and not (Cfg.KAFriends and e.isPlayer and isFriend(e.name)) then
+		if ok and not (Cfg.KAFriends and e.isPlayer and isFriend(e.name)) and not whitelisted(e.name) then
 			local d = (e.root.Position - root.Position).Magnitude
 			if d <= range and (not bestD or d < bestD) then best, bestD = e, d end
 		end
@@ -476,7 +449,6 @@ local function hitEffect(pos)
 	pcall(rem.FireServer, rem, "AttackHitEffect", pos, { HitSize = Vector3.zero, HitCFrame = CFrame.new(pos), RefPos = pos })
 end
 
--- the pounce sends the NAME of a hit bone: take a real "Capsule_*" part of the target if it has one
 local function boneOf(targetModel, root)
 	local best, bestD
 	for _, d in ipairs(targetModel:GetDescendants()) do
@@ -505,47 +477,51 @@ end
 local function killAuraTick()
 	local root = rootOf(myModel())
 	if not root then kaStatus("KA: no character") return end
-	local range = math.min(Cfg.KARange, 25)
+	local range = math.min(Cfg.KARange, 100)
 	local best, bestD = nearestKA(root, range)
 	if not best then kaStatus("KA: nobody in range " .. range) return end
 	if Cfg.KAFace then pcall(faceTarget, best.root.Position) end
 
-	if Cfg.KAButton then
-		-- press the game's own attack button so the game's own hit detection runs
-		local b = findAttackButton()
-		if not b then kaStatus("KA: NormalAttackButton not found (mobile layout only)") return end
-		if not vimClick(b) then pressSignals(b) end
-		kaStatus("KA button -> " .. best.name .. " (" .. math.floor(bestD) .. "m)")
-		return
+	local mode = Cfg.KAMode or 3
+	local fired = 0
+
+	-- M1 (normal attack)
+	if mode == 1 or mode == 3 then
+		if Cfg.KAButton then
+			local b = findAttackButton()
+			if not b then kaStatus("KA: NormalAttackButton not found (mobile layout only)") return end
+			if not vimClick(b) then pressSignals(b) end
+			fired = fired + 1
+		else
+			local main = findRemote(REM_ATTACK_MAIN)
+			if not main or not main.Parent then kaStatus("KA: AttackHandlerRemoteEvent missing") return end
+			if Cfg.KASound then attackSound("AttackSound") end
+			if pcall(main.FireServer, main, best.hum) then fired = fired + 1 end
+			if Cfg.KASound then hitEffect(best.root.Position) end
+		end
 	end
 
-	local main = findRemote(REM_ATTACK_MAIN)
-	if not main or not main.Parent then kaStatus("KA: AttackHandlerRemoteEvent missing") return end
-	local fired = 0
-	if Cfg.KASound then attackSound("AttackSound") end
-	if pcall(main.FireServer, main, best.hum) then fired = fired + 1 end
-	if Cfg.KASound then hitEffect(best.root.Position) end
-	if Cfg.KASpecial then
+	-- Special (pounce / pin)
+	if mode == 2 or mode == 3 then
 		if Cfg.KASound then attackSound("SpecialAttackSound") end
 		local sp = findRemote(REM_ATTACK_SPECIAL)
 		if sp and sp.Parent then
 			local bone = boneOf(best.model, root)
 			if pcall(sp.FireServer, sp, best.hum, bone) then
 				fired = fired + 1
-				-- your own client sends "Cancel" about half a second after the pin
 				task.delay(0.5, function() pcall(sp.FireServer, sp, "Cancel") end)
 			end
 		end
 	end
-	kaStatus("KA: " .. best.name .. " (" .. math.floor(bestD) .. "m) fired=" .. fired)
+
+	kaStatus("KA: " .. best.name .. " (" .. math.floor(bestD) .. "m) mode=" .. KA_MODES[mode] .. " fired=" .. fired)
 end
 
 ---------------- anti grab ----------------
--- Your dump showed what "being grabbed" looks like on your own model:
---   IsWeldedToPlayer = true, NetworkOwnerPlayerName = <grabber>, MovementDisabled = true
--- Detection is reliable. The ESCAPE input is NOT known yet: this only presses escape-style buttons
--- that exist while you are grabbed. Record 60s while being grabbed to capture the real escape.
-local AG = { cache = {}, cacheT = -100, lastVim = 0, lastMsg = 0, presses = 0, since = nil }
+-- Detection: IsWeldedToPlayer = true, NetworkOwnerPlayerName = <grabber>.
+-- v3.6: some games leave MovementDisabled=true (char/humanoid) and/or WalkSpeed=0
+-- AFTER the escape, so you can't move. We force-clear it every tick.
+local AG = { cache = {}, cacheT = -100, lastVim = 0, lastMsg = 0, presses = 0, since = nil, lastFixMsg = -100 }
 
 local function grabState()
 	local m = myModel()
@@ -555,7 +531,41 @@ local function grabState()
 	return false, nil
 end
 
+local function restoreMovement()
+	local m = myModel()
+	if not m then return false end
+	local fixed = false
+	if m:GetAttribute("MovementDisabled") == true then
+		pcall(function() m:SetAttribute("MovementDisabled", false) end)
+		fixed = true
+	end
+	local hum = m:FindFirstChildOfClass("Humanoid")
+	if hum then
+		if hum:GetAttribute("MovementDisabled") == true then
+			pcall(function() hum:SetAttribute("MovementDisabled", false) end)
+			fixed = true
+		end
+		if hum.WalkSpeed == 0 then
+			pcall(function() hum.WalkSpeed = 16 end)
+			fixed = true
+		end
+		-- unstick from any Seated/Physics state left over from the grab
+		if hum:GetState() == Enum.HumanoidStateType.Seated or hum:GetState() == Enum.HumanoidStateType.Physics then
+			pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
+			fixed = true
+		end
+	end
+	if fixed and os.clock() - AG.lastFixMsg > 3 then
+		AG.lastFixMsg = os.clock()
+		Status.set("AntiGrab: restored movement after grab")
+	end
+	return fixed
+end
+
 local function antiGrabTick()
+	-- v3.6: always try to restore movement (even right after escaping)
+	restoreMovement()
+
 	local grabbed, who = grabState()
 	if not grabbed then AG.since = nil return end
 	if not AG.since then
@@ -619,7 +629,6 @@ local function infStatsTick()
 		local v = m:GetAttribute(n)
 		if type(v) == "number" then
 			any = true
-			-- stats are percentages: hold at 100 (or higher if the game really goes higher)
 			local mx = math.max(100, Inf.max[n] or 0, v)
 			Inf.max[n] = mx
 			if math.abs(v - mx) > 0.01 then
@@ -772,11 +781,6 @@ do
 end
 
 ---------------- survival ----------------
--- Flows copied from your recording:
---   eat   : SetFoodTypeRemoteEvent("Meat") -> SubState("Eating") -> StartEatingCarcassesRemotEvent(carcass)
---           ... SubState(nil) to stop
---   drink : SubState("Drinking") ... SubState(nil)   (works only when you stand in / at water)
---   rest  : SendCurrentStateToServerRemoteEvent("Resting") ... "Idling"
 local Surv = { busy = false, cool = {} }
 local function cooled(kind) return os.clock() >= (Surv.cool[kind] or 0) end
 
@@ -1237,7 +1241,6 @@ local function espTick()
 		if Cfg.WEggs then wList("PlayerEggNestsFolder", nil, "Nest/Egg", Color3.fromRGB(150, 200, 255), 40) end
 		if Cfg.WZones then wList("MapZones", nil, "Zone", Color3.fromRGB(255, 255, 255), 40) end
 		if Cfg.WLeaves then
-			-- uses the prompts the game has shown you so far (walk past plants to "learn" them)
 			local list = {}
 			for p, info in pairs(Seen) do
 				local par = p.Parent
@@ -1272,8 +1275,6 @@ local function espTick()
 end
 
 ---------------- recorder (60s, auto copy) ----------------
--- Nothing is hooked until you press the Record button. The __namecall hook it installs
--- cannot be removed until you re-join, but it only passes calls through once recording ends.
 local REC_SECS = 60
 local recBtn = nil
 local Rec = {
@@ -1324,7 +1325,6 @@ function Rec.log(tag, text)
 	if #Rec.lines > 500 then table.remove(Rec.lines, 1) end
 end
 
--- called (from a new thread) for every FireServer / InvokeServer of the game while recording
 local REC_NOISE = { BodyRotationReplicationHandlerRemoteEvent = true, ReplicateCameraPositionUnreliableRemoteEvent = true }
 local REC_QUIET = { EmoteSound = true, AttackSound = true, SpecialAttackSound = true, DeathSound = true, WaterSplashEffect = true }
 local function recOnCall(m, self, args)
@@ -1332,7 +1332,6 @@ local function recOnCall(m, self, args)
 	local nm = tostring(self.Name)
 	if REC_NOISE[nm] then return end
 	Rec.log("OUT", (m == "FireServer" and "Ev:" or "Fn:") .. nm .. " <- " .. recJoin(args))
-	-- learn the real values the game itself sends
 	if nm == REM_SAVE_STATS and type(args[1]) == "string" and #args[1] < 40 then Inf.char = args[1] end
 	if nm == REM_ATTACK_SPECIAL and type(args[2]) == "string" and #args[2] < 60 then KA.bone = args[2] end
 end
@@ -1438,7 +1437,6 @@ local function recUiTick()
 	end
 end
 
--- prompts are logged live from PromptShown / PromptTriggered (no map scan)
 local function recPromptTick() end
 track(PPS.PromptShown:Connect(function(p)
 	if not Rec.on then return end
@@ -1649,7 +1647,6 @@ for i, n in ipairs(TABS) do
 	tabBtns[n] = b
 end
 
--- PAGE = the tab being built, CG = the group (card) rows are added to
 local PAGE, CG = nil, nil
 local function group(title)
 	local f = Instance.new("Frame")
@@ -1871,16 +1868,93 @@ end
 do -- Combat
 	PAGE = pages.Combat
 	group("Kill Aura")
-	note("Remote mode copies your own recorded attack (sound, AttackHandler, hit effect). The server still checks that the target is inside your REAL hitbox, so only targets within bite range get hurt. Button mode presses the game's own attack button instead. Not verified.", 88)
+	note("Remote mode copies your own recorded attack (sound, AttackHandler, hit effect). The server still checks the target is inside your REAL hitbox, so far targets may not take damage - raise the range, but if 25 does nothing the server cap is real. Button mode presses the game's own attack button instead. Not verified.", 96)
 	toggle("KillAura", "Kill Aura")
 	toggle("KAButton", "Use game's attack BUTTON (mobile)")
-	toggle("KASpecial", "Add Pounce (pins target)")
 	toggle("KASound", "Mimic game effects (sound/hit)")
 	toggle("KAFace", "Face target while attacking")
 	toggle("KAFriends", "Skip friends")
 	toggle("KAPlayersOnly", "Players only")
-	stepper("KARange", "KA range", 4, 25, 1)
+	stepper("KARange", "KA range", 4, 100, 1)
 	stepper("KARate", "KA delay (s)", 0.3, 2, 0.05)
+
+	group("Attack Mode")
+	local modeBtn
+	local function refreshMode()
+		if modeBtn then modeBtn.Text = "Attack mode: " .. KA_MODES[Cfg.KAMode or 3] .. " (tap to change)" end
+	end
+	modeBtn = button("Attack mode: M1+Special (tap to change)", function()
+		Cfg.KAMode = ((Cfg.KAMode or 3) % 3) + 1
+		refreshMode()
+		Status.set("KA mode: " .. KA_MODES[Cfg.KAMode])
+	end)
+	setters.KAMode = function(v)
+		Cfg.KAMode = math.max(1, math.min(3, math.floor(tonumber(v) or 3)))
+		refreshMode()
+	end
+	refreshMode()
+	note("M1 = normal attack only. Special = pounce only (pins target, sends Cancel after 0.5s). M1+Special = both in one tick.", 44)
+
+	group("Kill Aura Whitelist")
+	toggle("KAUseWhitelist", "Enable whitelist (skip these)")
+	do
+		local r = rowH(30)
+		local box = Instance.new("TextBox")
+		box.Size = UDim2.new(1, -152, 0, 24)
+		box.Position = UDim2.new(0, 6, 0.5, -12)
+		box.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
+		box.TextColor3 = TXT
+		box.PlaceholderText = "Player name..."
+		box.PlaceholderColor3 = Color3.fromRGB(140, 140, 155)
+		box.Text = ""
+		box.Font = Enum.Font.Gotham
+		box.TextSize = 12
+		box.ClearTextOnFocus = false
+		box.Parent = r
+		corner(box, 5)
+		local add = Instance.new("TextButton")
+		add.Size = UDim2.fromOffset(64, 24)
+		add.Position = UDim2.new(1, -142, 0.5, -12)
+		add.BackgroundColor3 = Color3.fromRGB(46, 120, 90)
+		add.BorderSizePixel = 0
+		add.Text = "ADD"
+		add.TextColor3 = Color3.new(1, 1, 1)
+		add.Font = Enum.Font.GothamBold
+		add.TextSize = 11
+		add.Parent = r
+		corner(add, 5)
+		local clr = Instance.new("TextButton")
+		clr.Size = UDim2.fromOffset(64, 24)
+		clr.Position = UDim2.new(1, -72, 0.5, -12)
+		clr.BackgroundColor3 = Color3.fromRGB(150, 60, 60)
+		clr.BorderSizePixel = 0
+		clr.Text = "CLEAR"
+		clr.TextColor3 = Color3.new(1, 1, 1)
+		clr.Font = Enum.Font.GothamBold
+		clr.TextSize = 11
+		clr.Parent = r
+		corner(clr, 5)
+		add.MouseButton1Click:Connect(function()
+			local n = box.Text:gsub("^%s+", ""):gsub("%s+$", "")
+			if #n > 0 then
+				for _, w in ipairs(KAWhitelist) do
+					if w:lower() == n:lower() then
+						Status.set("KA whitelist: " .. n .. " already added")
+						return
+					end
+				end
+				KAWhitelist[#KAWhitelist + 1] = n
+				box.Text = ""
+				Status.set("KA whitelist: added " .. n .. " (" .. #KAWhitelist .. " total)")
+			end
+		end)
+		clr.MouseButton1Click:Connect(function()
+			local n = #KAWhitelist
+			KAWhitelist = {}
+			Status.set("KA whitelist cleared (" .. n .. " removed)")
+		end)
+	end
+	note("Whitelist = names the aura will NEVER attack (works for players and animals). Not saved to config.", 30)
 
 	group("Infinite Stats")
 	toggle("InfStamina", "Infinite Stamina")
@@ -1892,7 +1966,7 @@ do -- Combat
 
 	group("Anti-Grab")
 	toggle("AntiGrab", "Grab alert + escape buttons", function() AG.cache = {} end)
-	note("Detects when someone grabs you (IsWeldedToPlayer) and presses escape-style buttons if the game shows any. The real escape input is not recorded yet: tap Record 60s while grabbed and send me the log.", 74)
+	note("Detects when someone grabs you (IsWeldedToPlayer) and presses escape-style buttons if the game shows any. v3.6: after escaping it force-clears MovementDisabled (char + humanoid) and a stuck WalkSpeed=0 so you can move again. The real escape input is not recorded yet: tap Record 60s while grabbed and send me the log.", 88)
 end
 
 do -- Visuals
@@ -1999,7 +2073,6 @@ end
 
 local function dumpAll()
 	local lines = { "== DinoLife FULL dump (remotes + UI + prompts + stats) ==" }
-	local n = 0
 
 	lines[#lines + 1] = "-- REMOTES --"
 	treeWalk(RepStorage, 15000, 12, function(c)
@@ -2096,7 +2169,6 @@ loop(0.5, applyVisuals)
 loop(0.7, survTick)
 loop(1, function() if Cfg.AutoPickup then pickupTick() end end)
 
--- Auto Quest: once per 60 seconds
 do
 	local nextClaim = 0
 	loop(2, function()
