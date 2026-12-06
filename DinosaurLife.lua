@@ -2,18 +2,12 @@
   DinoLife Hub v3.9 | Dinosaur Life | place 75541741887441
   COMPLETE build -> replace the whole file with this.
 
-  Whitelist updates:
-   - Search results stay visible when closing the mobile keyboard
-     (only hide when search box is cleared or after adding).
-   - Shows a live list of whitelisted players you added.
-   - Each added player has an UNADD button to remove them
-     individually (plus CLEAR to remove all).
-
-  (kept from v3.9:)
-   - Sliders on every numeric control (- / + + drag bar in sync).
-   - Kill Aura max range 70 | ESP max distance 5000.
-   - Instant movement restore after Special Attack / after grab.
-   - Escape = SIGNALS ONLY; AntiGrab never runs while YOU attack.
+  Whitelist fix:
+   - Adding a player automatically enables KAUseWhitelist (ON).
+   - Checks Player.Name, Player.DisplayName, Model.Name,
+     and model/player attributes so whitelisted players are
+     never targeted by Kill Aura.
+   - Search & added list show DisplayName when different.
 =========================================================]]
 
 local VERSION = "3.9"
@@ -315,14 +309,47 @@ overlay.Parent = gui
 local liveCache = { t = -100, list = {}, total = 0 }
 local FOLDER_WORDS = { "animal", "dino", "npc", "mob", "creature", "prey", "enemy", "beast" }
 
+local function resolvePlayerForModel(m)
+	if not m then return nil end
+	local direct = Players:FindFirstChild(m.Name)
+	if direct then return direct end
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p.Character == m or p.DisplayName == m.Name then
+			return p
+		end
+	end
+	for _, attr in ipairs({ "PlayerName", "OwnerName", "Owner", "Username" }) do
+		local v = m:GetAttribute(attr)
+		if type(v) == "string" and #v > 0 then
+			local byAttr = Players:FindFirstChild(v)
+			if byAttr then return byAttr end
+			for _, p in ipairs(Players:GetPlayers()) do
+				if p.Name:lower() == v:lower() or p.DisplayName:lower() == v:lower() then
+					return p
+				end
+			end
+		end
+	end
+	return nil
+end
+
 local function livingEntry(c, me, out, seen)
 	if seen[c] or c == me or c.Name == LP.Name or not c:IsA("Model") then return end
-	seen[c] = true
 	local hum = c:FindFirstChildOfClass("Humanoid")
 	if not hum or hum.Health <= 0 or hum:GetAttribute("IsDead") == true then return end
+	local plr = resolvePlayerForModel(c)
+	if plr == LP then return end
+	seen[c] = true
 	local r = rootOf(c)
 	if not r then return end
-	out[#out + 1] = { model = c, hum = hum, root = r, name = c.Name, isPlayer = Players:FindFirstChild(c.Name) ~= nil }
+	out[#out + 1] = {
+		model = c,
+		hum = hum,
+		root = r,
+		name = c.Name,
+		player = plr,
+		isPlayer = plr ~= nil,
+	}
 end
 
 local function livingScan()
@@ -339,7 +366,7 @@ local function livingScan()
 	local kids = workspace:GetChildren()
 	for _, c in ipairs(kids) do
 		if c:IsA("Model") then
-			if c:GetAttribute("AnimalName") ~= nil or c:GetAttribute("AnimalType") ~= nil then
+			if c:GetAttribute("AnimalName") ~= nil or c:GetAttribute("AnimalType") ~= nil or c:GetAttribute("PlayerName") ~= nil then
 				livingEntry(c, me, out, seen)
 			end
 		elseif c:IsA("Folder") then
@@ -504,25 +531,57 @@ local function faceTarget(pos)
 	root.CFrame = CFrame.lookAt(root.Position, look)
 end
 
-local function whitelisted(name)
-	if not Cfg.KAUseWhitelist then return false end
-	local n = tostring(name):lower()
+local function collectCandidates(entry)
+	local names = {}
+	local function add(s)
+		if type(s) == "string" then
+			s = s:match("^%s*(.-)%s*$")
+			if #s > 0 then names[#names + 1] = s:lower() end
+		end
+	end
+	add(entry.name)
+	if entry.model then
+		add(entry.model.Name)
+		for _, a in ipairs({ "PlayerName", "OwnerName", "Owner", "Username", "DisplayName" }) do
+			add(entry.model:GetAttribute(a))
+		end
+	end
+	if entry.player then
+		add(entry.player.Name)
+		add(entry.player.DisplayName)
+	end
+	return names
+end
+
+local function whitelisted(entry)
+	if not Cfg.KAUseWhitelist or #KAWhitelist == 0 then return false end
+	local cands = collectCandidates(entry)
 	for _, w in ipairs(KAWhitelist) do
-		if tostring(w):lower() == n then return true end
+		local wl = tostring(w):match("^%s*(.-)%s*$"):lower()
+		if #wl > 0 then
+			for _, cand in ipairs(cands) do
+				if cand == wl then return true end
+				if #wl >= 4 and cand:find(wl, 1, true) then return true end
+			end
+		end
 	end
 	return false
 end
 
 local function nearestKA(root, range)
-	local best, bestD
+	local best, bestD, skippedWhite = nil, nil, 0
 	for _, e in ipairs(livingScan()) do
 		local ok = e.isPlayer or not Cfg.KAPlayersOnly
-		if ok and not (Cfg.KAFriends and e.isPlayer and isFriend(e.name)) and not whitelisted(e.name) then
-			local d = (e.root.Position - root.Position).Magnitude
-			if d <= range and (not bestD or d < bestD) then best, bestD = e, d end
+		if ok and not (Cfg.KAFriends and e.isPlayer and isFriend(e.name)) then
+			if whitelisted(e) then
+				skippedWhite = skippedWhite + 1
+			else
+				local d = (e.root.Position - root.Position).Magnitude
+				if d <= range and (not bestD or d < bestD) then best, bestD = e, d end
+			end
 		end
 	end
-	return best, bestD
+	return best, bestD, skippedWhite
 end
 
 local function attackSound(kind)
@@ -576,8 +635,15 @@ local function killAuraTick()
 	local root = rootOf(myModel())
 	if not root then kaStatus("KA: no character") return end
 	local range = math.min(Cfg.KARange, 70)
-	local best, bestD = nearestKA(root, range)
-	if not best then kaStatus("KA: nobody in range " .. range) return end
+	local best, bestD, skippedWhite = nearestKA(root, range)
+	if not best then
+		if skippedWhite > 0 then
+			kaStatus("KA: skipped " .. skippedWhite .. " whitelisted nearby")
+		else
+			kaStatus("KA: nobody in range " .. range)
+		end
+		return
+	end
 	if Cfg.KAFace then pcall(faceTarget, best.root.Position) end
 
 	local mode = Cfg.KAMode or 3
@@ -2208,7 +2274,8 @@ do -- Combat
 			for _, p in ipairs(Players:GetPlayers()) do
 				if p ~= LP and count < 8 then
 					local nm = p.Name
-					if nm:lower():find(q, 1, true) then
+					local dn = p.DisplayName
+					if nm:lower():find(q, 1, true) or (dn and dn:lower():find(q, 1, true)) then
 						count = count + 1
 						matches[#matches + 1] = p
 					end
@@ -2216,11 +2283,14 @@ do -- Combat
 			end
 			res.Visible = #matches > 0
 			for _, p in ipairs(matches) do
+				local labelText = (p.DisplayName and p.DisplayName ~= p.Name)
+					and (p.Name .. " (" .. p.DisplayName .. ")")
+					or p.Name
 				local pb = Instance.new("TextButton")
 				pb.Size = UDim2.new(1, -4, 0, 22)
 				pb.BackgroundColor3 = ROWC
 				pb.BorderSizePixel = 0
-				pb.Text = p.Name
+				pb.Text = labelText
 				pb.TextColor3 = TXT
 				pb.Font = Enum.Font.Gotham
 				pb.TextSize = 11
@@ -2240,18 +2310,31 @@ do -- Combat
 			local n = box.Text:gsub("^%s+", ""):gsub("%s+$", "")
 			if #n > 0 then
 				local exact = Players:FindFirstChild(n)
-				if exact and exact ~= LP then n = exact.Name end
+				if exact and exact ~= LP then
+					n = exact.Name
+				else
+					for _, p in ipairs(Players:GetPlayers()) do
+						if p ~= LP and (p.Name:lower() == n:lower() or p.DisplayName:lower() == n:lower()) then
+							n = p.Name
+							break
+						end
+					end
+				end
 				for _, w in ipairs(KAWhitelist) do
 					if w:lower() == n:lower() then
-						Status.set("KA whitelist: " .. n .. " already added")
+						if not Cfg.KAUseWhitelist and setters.KAUseWhitelist then setters.KAUseWhitelist(true) end
+						Status.set("KA whitelist: " .. n .. " already added (whitelist ON)")
 						return
 					end
 				end
 				KAWhitelist[#KAWhitelist + 1] = n
+				if not Cfg.KAUseWhitelist and setters.KAUseWhitelist then
+					setters.KAUseWhitelist(true)
+				end
 				box.Text = ""
 				res.Visible = false
 				rebuildAddedList()
-				Status.set("KA whitelist: added " .. n .. " (" .. #KAWhitelist .. " total)")
+				Status.set("KA whitelist ON + added " .. n .. " (" .. #KAWhitelist .. " total)")
 			end
 		end)
 
@@ -2262,7 +2345,7 @@ do -- Combat
 			Status.set("KA whitelist cleared (" .. n .. " removed)")
 		end)
 	end
-	note("Search results stay open when closing keyboard. Tap a player then ADD to show them in Added Whitelist, or tap UNADD next to any name to remove them.", 48)
+	note("Adding a player automatically turns Enable whitelist ON. Matches Player.Name, DisplayName, and model attributes.", 48)
 
 	group("Infinite Stats")
 	toggle("InfStamina", "Infinite Stamina")
@@ -2545,7 +2628,7 @@ end)
 showTab("Main")
 loadCfg(true)
 Status.set("v" .. VERSION .. " ready - tap DL to open")
-print(("[DinoHub v%s] loaded | KA max 70 | ESP max 5000 | sliders=on | whitelist=persistent search + list + unadd | firesignal=%s fireprompt=%s gethui=%s writefile=%s VIM=%s | no hooks installed"):format(
+print(("[DinoHub v%s] loaded | KA max 70 | ESP max 5000 | sliders=on | whitelist=auto-on + multi-name match | firesignal=%s fireprompt=%s gethui=%s writefile=%s VIM=%s | no hooks installed"):format(
 	VERSION,
 	tostring(typeof(firesignal) == "function"),
 	tostring(typeof(fireproximityprompt) == "function"),
