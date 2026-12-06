@@ -1,16 +1,15 @@
 --[[=========================================================
-  DinoLife Hub v4.3 | Dinosaur Life | place 75541741887441
+  DinoLife Hub v4.4 | Dinosaur Life | place 75541741887441
   COMPLETE build -> replace the whole file with this.
 
-  v4.3 Fix:
-   - Uses exact grab signals observed in record log:
-     TriggerRagdollRemoteEvent, LatchedPlayersNotifyRemoteEvent,
-     MovementDisabled, and ExitLatchScreenGui.
-   - Targets ExitLatchScreenGui buttons & QTE ring/green timing
-     reliably and restores movement immediately on release.
+  v4.4 Fix:
+   - Removes VIM mouse events from AntiGrab so no desktop
+     mouse cursor appears and mobile UI stays intact.
+   - Keeps MouseIconEnabled = false during AntiGrab & release.
+   - Uses firesignal / getconnections + latch/movement restore.
 =========================================================]]
 
-local VERSION = "4.3"
+local VERSION = "4.4"
 
 local Players = game:GetService("Players")
 local RS = game:GetService("RunService")
@@ -178,6 +177,10 @@ local function isFriend(name)
 	return r
 end
 
+local function hideMouseCursor()
+	pcall(function() UIS.MouseIconEnabled = false end)
+end
+
 ---------------- movement restore (instant after special / grab) ----------------
 local MoveFix = { untilT = 0, ws = 16, jp = 50 }
 local ATTRIB_LOCKS = { "MovementDisabled", "MovementLocked", "Frozen" }
@@ -274,7 +277,7 @@ local AG = {
 	since = nil, who = nil, attackerUntil = 0, lastDeep = -100,
 	latchedUntil = 0, latchedWho = nil, ragdoll = false, lastTap = 0,
 	wasGreen = false, ringSizeHist = {}, greenReady = false, ringReady = false,
-	tapPos = nil,
+	exitGuiActive = false,
 }
 
 ---------------- GUI roots ----------------
@@ -696,7 +699,7 @@ local function killAuraTick()
 	kaStatus("KA: " .. best.name .. " (" .. math.floor(bestD) .. "m) mode=" .. KA_MODES[mode] .. " fired=" .. fired)
 end
 
----------------- anti grab & ExitLatchScreenGui QTE escape ----------------
+---------------- anti grab (NO VIM / NO MOUSE CURSOR / NO PC UI) ----------------
 local function isGreenColor(col)
 	if typeof(col) ~= "Color3" then return false end
 	return (col.G > 0.50) and (col.G > col.R + 0.14) and (col.G > col.B + 0.14)
@@ -716,10 +719,9 @@ local function inspectEscapeQTE()
 	local buttons = {}
 	local greenReady = false
 	local ringReady = false
-	local tapCenter = nil
 	local exitGuiActive = false
 	local pg = LP:FindFirstChild("PlayerGui")
-	if not pg then return buttons, false, false, nil, false end
+	if not pg then return buttons, false, false, false end
 
 	local cam = workspace.CurrentCamera
 	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
@@ -803,17 +805,11 @@ local function inspectEscapeQTE()
 				local txtLow = txt:lower():gsub("^%s+", ""):gsub("%s+$", "")
 				local isTapWord = (txtLow == "tap") or (txtLow:sub(1, 7) == "tap to ")
 
-				if (isTapWord or isExitLatch) and d:IsA("GuiObject") and d.AbsoluteSize.X > 4 and d.AbsoluteSize.Y > 4 then
-					local p = d.AbsolutePosition + d.AbsoluteSize * 0.5
-					local yOff = (sg.IgnoreGuiInset == false) and GuiService:GetGuiInset().Y or 0
-					tapCenter = Vector2.new(p.X, p.Y + yOff)
-				end
-
 				if d:IsA("GuiButton") and d.AbsoluteSize.X > 4 and d.AbsoluteSize.Y > 4 then
 					local par, gp = d.Parent, d.Parent and d.Parent.Parent
 					local hay = norm(sg.Name) .. " " .. norm(d.Name) .. " " .. norm(txt) .. " "
 						.. norm(par and par.Name) .. " " .. norm(gp and gp.Name)
-					if isEscapeGui or isTapWord or matchAny(hay, GRAB_WORDS) then
+					if isExitLatch or isTapWord or matchAny(hay, GRAB_WORDS) then
 						buttons[#buttons + 1] = {
 							btn = d, name = d.Name, text = txt, screen = sg.Name, hay = hay
 						}
@@ -829,12 +825,7 @@ local function inspectEscapeQTE()
 		end
 	end
 
-	return buttons, greenReady, ringReady, tapCenter, exitGuiActive
-end
-
-local function findEscapeButtons()
-	local btns = inspectEscapeQTE()
-	return btns
+	return buttons, greenReady, ringReady, exitGuiActive
 end
 
 local function grabState()
@@ -853,8 +844,8 @@ local function grabState()
 	if AG.ragdoll then
 		return true, tostring(AG.latchedWho or "pounced")
 	end
-	local escBtns, greenReady, ringReady, tapCenter, exitGuiActive = inspectEscapeQTE()
-	if exitGuiActive or #escBtns > 0 or greenReady or ringReady or tapCenter ~= nil then
+	local escBtns, greenReady, ringReady, exitGuiActive = inspectEscapeQTE()
+	if exitGuiActive or #escBtns > 0 or greenReady or ringReady then
 		return true, tostring(AG.latchedWho or "ExitLatch")
 	end
 	return false, nil
@@ -902,6 +893,7 @@ task.spawn(function()
 					AG.latchedUntil = 0
 					AG.ragdoll = false
 					restoreMovement(true)
+					if Cfg.AntiGrab then hideMouseCursor() end
 				end
 			end))
 		end
@@ -916,6 +908,7 @@ task.spawn(function()
 				else
 					AG.latchedUntil = 0
 					restoreMovement(true)
+					if Cfg.AntiGrab then hideMouseCursor() end
 				end
 			end))
 		end
@@ -931,6 +924,7 @@ task.spawn(function()
 					AG.latchedUntil = 0
 					AG.ragdoll = false
 					restoreMovement(true)
+					if Cfg.AntiGrab then hideMouseCursor() end
 				end
 			end))
 		end
@@ -943,6 +937,9 @@ end)
 local function antiGrabTick()
 	if os.clock() < AG.attackerUntil then return end
 
+	-- Keep cursor hidden so mobile UI stays mobile
+	hideMouseCursor()
+
 	local grabbed, who = grabState()
 
 	if not grabbed and AG.since then
@@ -952,9 +949,10 @@ local function antiGrabTick()
 		AG.ringSizeHist = {}
 		releaseLatchRemote()
 		restoreMovement(true)
-		task.delay(0.15, function() restoreMovement(true) end)
-		task.delay(0.4, function() restoreMovement(true) end)
-		Status.set("AntiGrab: escaped from " .. (AG.who or "grab") .. " - movement restored")
+		hideMouseCursor()
+		task.delay(0.15, function() restoreMovement(true) hideMouseCursor() end)
+		task.delay(0.4, function() restoreMovement(true) hideMouseCursor() end)
+		Status.set("AntiGrab: escaped from " .. (AG.who or "grab") .. " (no mouse)")
 		AG.who = nil
 		return
 	end
@@ -966,46 +964,39 @@ local function antiGrabTick()
 	if not AG.since then
 		AG.since = os.clock()
 		AG.who = who
-		Status.set("POUNCED/GRABBED by " .. tostring(who) .. " - watching QTE...")
+		Status.set("POUNCED/GRABBED by " .. tostring(who) .. " - escaping without mouse...")
 	end
+
+	restoreMovement(false)
 
 	if os.clock() - AG.cacheT > 0.08 then
 		AG.cacheT = os.clock()
-		local btns, greenReady, ringReady, tapCenter, exitGuiActive = inspectEscapeQTE()
+		local btns, greenReady, ringReady, exitGuiActive = inspectEscapeQTE()
 		AG.cache = btns
 		AG.greenReady = greenReady
 		AG.ringReady = ringReady
 		AG.exitGuiActive = exitGuiActive
-		if tapCenter then AG.tapPos = tapCenter end
 	end
 
 	local hitWindow = AG.greenReady or AG.ringReady or AG.exitGuiActive
-	local canPress = hitWindow and (os.clock() - AG.lastTap > 0.24)
+	local canPress = hitWindow and (os.clock() - AG.lastTap > 0.22)
 
 	if canPress then
 		AG.lastTap = os.clock()
-		local pressed = false
+		local firedAny = false
 		for _, e in ipairs(AG.cache) do
 			local b = e.btn
 			if b.Parent and visibleChain(b) then
-				local s1 = pressSignals(b)
-				local s2 = vimClick(b, true)
-				if s1 or s2 then pressed = true end
+				if pressSignals(b) then firedAny = true end
 				AG.presses = AG.presses + 1
 			end
 		end
-		if not pressed and VIM then
-			local pt = AG.tapPos
-			if not pt then
-				local cam = workspace.CurrentCamera
-				local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
-				pt = Vector2.new(vp.X * 0.5, vp.Y * 0.88)
-			end
-			if vimClickAt(pt.X, pt.Y, true) then
-				AG.presses = AG.presses + 1
-			end
+		if not firedAny then
+			releaseLatchRemote()
+			restoreMovement(true)
 		end
-		Status.set("AntiGrab: TAP HIT! (" .. AG.presses .. " hits) [" .. tostring(who) .. "]")
+		hideMouseCursor()
+		Status.set("AntiGrab: SIGNAL HIT (" .. AG.presses .. ") [" .. tostring(who) .. "]")
 	elseif os.clock() - AG.lastMsg > 1.8 then
 		AG.lastMsg = os.clock()
 		local stateLabel = AG.greenReady and "GREEN" or (AG.ringReady and "RING-READY" or (AG.exitGuiActive and "EXITLATCH" or "waiting"))
@@ -1350,7 +1341,7 @@ local function claimAll()
 					task.wait(0.25)
 					treeWalk(sg, 600, 8, function(d)
 						if d.Name == "ClaimButton" and d:IsA("GuiButton") and visibleChain(d) then
-							if tapButton(d) then pressed = pressed + 1 end
+							if pressSignals(d) then pressed = pressed + 1 end
 							task.wait(0.4)
 						end
 					end)
@@ -2373,7 +2364,7 @@ do -- Combat
 	toggle("KAPlayersOnly", "Players only")
 	stepper("KARange", "KA range (max 70)", 4, 70, 1)
 	stepper("KARate", "KA delay (s)", 0.3, 2, 0.05)
-	note("v4.3: after your Special Attack the game locks your movement for 3-4s - the hub clears that lock instantly and restores WalkSpeed/JumpPower.", 44)
+	note("v4.4: after your Special Attack the game locks your movement for 3-4s - the hub clears that lock instantly and restores WalkSpeed/JumpPower.", 44)
 
 	group("Attack Mode")
 	local modeBtn
@@ -2614,8 +2605,12 @@ do -- Combat
 	note("Holds your attributes at 100 on your screen every frame. Server Save also sends 100 through the game's own save remote every 15s - keep it OFF normally.", 60)
 
 	group("Anti-Grab")
-	toggle("AntiGrab", "ExitLatch QTE + green/ring escape", function() AG.cache = {} AG.ringSizeHist = {} end)
-	note("Detects ExitLatchScreenGui, ragdoll/latch events, and green/shrinking QTE timing to tap out and restore movement.", 52)
+	toggle("AntiGrab", "No-Mouse AntiGrab + movement fix", function(on)
+		AG.cache = {}
+		AG.ringSizeHist = {}
+		if on then hideMouseCursor() end
+	end)
+	note("v4.4: no VIM mouse events, no desktop UI mode, keeps cursor hidden, fires UI signals & restores movement.", 52)
 end
 
 do -- Visuals
@@ -2630,7 +2625,7 @@ do -- Visuals
 	toggle("Tracers", "Tracers")
 	stepper("ESPDist", "ESP distance (max 5000)", 100, 5000, 100)
 	stepper("ESPTextSize", "ESP text size", 10, 24, 1)
-	note("v4.3: distance cap raised to 5000 studs. Huge distances draw many billboards - lower it on weak devices.", 36)
+	note("v4.4: distance cap raised to 5000 studs. Huge distances draw many billboards - lower it on weak devices.", 36)
 
 	group("World ESP")
 	toggle("WorldESP", "Enable World ESP")
@@ -2886,7 +2881,7 @@ end)
 showTab("Main")
 loadCfg(true)
 Status.set("v" .. VERSION .. " ready - tap DL to open")
-print(("[DinoHub v%s] loaded | KA max 70 | ESP max 5000 | sliders=on | antigrap=ExitLatch+QTE | firesignal=%s fireprompt=%s gethui=%s writefile=%s VIM=%s | no hooks installed"):format(
+print(("[DinoHub v%s] loaded | KA max 70 | ESP max 5000 | sliders=on | antigrap=no-mouse | firesignal=%s fireprompt=%s gethui=%s writefile=%s VIM=%s | no hooks installed"):format(
 	VERSION,
 	tostring(typeof(firesignal) == "function"),
 	tostring(typeof(fireproximityprompt) == "function"),
