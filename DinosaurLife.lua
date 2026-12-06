@@ -2,23 +2,18 @@
   DinoLife Hub v3.9 | Dinosaur Life | place 75541741887441
   COMPLETE build -> replace the whole file with this.
 
-  v3.9 CHANGES (this stage only, everything else untouched):
-   - Whitelist search is now INSTANT: as you type the first 1-3
-     letters, matching players appear in a dropdown list right
-     under the box (no search button). Tap a name to fill the box,
-     then press ADD. Up to 8 matches from Players in the server.
+  Whitelist updates:
+   - Search results stay visible when closing the mobile keyboard
+     (only hide when search box is cleared or after adding).
+   - Shows a live list of whitelisted players you added.
+   - Each added player has an UNADD button to remove them
+     individually (plus CLEAR to remove all).
 
-  (kept exactly from v3.8:)
+  (kept from v3.9:)
    - Sliders on every numeric control (- / + + drag bar in sync).
    - Kill Aura max range 70 | ESP max distance 5000.
    - Instant movement restore after Special Attack / after grab.
    - Escape = SIGNALS ONLY; AntiGrab never runs while YOU attack.
-   - Everything else: fly, travel, auto eat/water/rest, quests,
-     pickup, inf stats, ESP, recorder, dump, save/load, panic.
-
-  VERSION 3.9 -> header + status bar + console.
-  If you do NOT see v3.9, Delta cached the old file (use ?v=3.9).
-  Risky toggles are never auto-enabled from a saved config.
 =========================================================]]
 
 local VERSION = "3.9"
@@ -2080,7 +2075,7 @@ do -- Combat
 		box.Position = UDim2.new(0, 6, 0.5, -12)
 		box.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
 		box.TextColor3 = TXT
-		box.PlaceholderText = "Type to search players..."
+		box.PlaceholderText = "Type 1-3 letters..."
 		box.PlaceholderColor3 = Color3.fromRGB(140, 140, 155)
 		box.Text = ""
 		box.Font = Enum.Font.Gotham
@@ -2088,6 +2083,7 @@ do -- Combat
 		box.ClearTextOnFocus = false
 		box.Parent = r
 		corner(box, 5)
+
 		local add = Instance.new("TextButton")
 		add.Size = UDim2.fromOffset(64, 24)
 		add.Position = UDim2.new(1, -142, 0.5, -12)
@@ -2099,6 +2095,7 @@ do -- Combat
 		add.TextSize = 11
 		add.Parent = r
 		corner(add, 5)
+
 		local clr = Instance.new("TextButton")
 		clr.Size = UDim2.fromOffset(64, 24)
 		clr.Position = UDim2.new(1, -72, 0.5, -12)
@@ -2111,8 +2108,7 @@ do -- Combat
 		clr.Parent = r
 		corner(clr, 5)
 
-		-- v3.9: INSTANT search: the list updates on every letter you
-		-- type (no search button). Tap a name to pick it, then ADD.
+		-- Search results stay visible when keyboard closes; only hide if text is empty or added
 		local res = Instance.new("Frame")
 		res.Size = UDim2.new(1, 0, 0, 0)
 		res.AutomaticSize = Enum.AutomaticSize.Y
@@ -2125,6 +2121,79 @@ do -- Combat
 		rl.Padding = UDim.new(0, 2)
 		rl.SortOrder = Enum.SortOrder.LayoutOrder
 		rl.Parent = res
+
+		-- Whitelisted players container + header
+		local addedHdr = Instance.new("TextLabel")
+		addedHdr.Size = UDim2.new(1, -6, 0, 16)
+		addedHdr.BackgroundTransparency = 1
+		addedHdr.Text = "Added Whitelist (0):"
+		addedHdr.TextColor3 = Color3.fromRGB(160, 220, 190)
+		addedHdr.Font = Enum.Font.GothamBold
+		addedHdr.TextSize = 11
+		addedHdr.TextXAlignment = Enum.TextXAlignment.Left
+		addedHdr.Parent = CG
+
+		local addedList = Instance.new("Frame")
+		addedList.Size = UDim2.new(1, 0, 0, 0)
+		addedList.AutomaticSize = Enum.AutomaticSize.Y
+		addedList.BackgroundColor3 = Color3.fromRGB(22, 22, 30)
+		addedList.BorderSizePixel = 0
+		addedList.Visible = false
+		addedList.Parent = CG
+		corner(addedList, 5)
+		local al = Instance.new("UIListLayout")
+		al.Padding = UDim.new(0, 2)
+		al.SortOrder = Enum.SortOrder.LayoutOrder
+		al.Parent = addedList
+
+		local function rebuildAddedList()
+			for _, c in ipairs(addedList:GetChildren()) do
+				if c:IsA("Frame") then c:Destroy() end
+			end
+			addedHdr.Text = "Added Whitelist (" .. #KAWhitelist .. "):"
+			addedList.Visible = #KAWhitelist > 0
+			for idx, name in ipairs(KAWhitelist) do
+				local item = Instance.new("Frame")
+				item.Size = UDim2.new(1, -4, 0, 24)
+				item.BackgroundColor3 = ROWC
+				item.BorderSizePixel = 0
+				item.Parent = addedList
+				corner(item, 4)
+
+				local nl = Instance.new("TextLabel")
+				nl.Size = UDim2.new(1, -68, 1, 0)
+				nl.Position = UDim2.new(0, 6, 0, 0)
+				nl.BackgroundTransparency = 1
+				nl.Text = name
+				nl.TextColor3 = TXT
+				nl.Font = Enum.Font.Gotham
+				nl.TextSize = 11
+				nl.TextXAlignment = Enum.TextXAlignment.Left
+				nl.TextTruncate = Enum.TextTruncate.AtEnd
+				nl.Parent = item
+
+				local unadd = Instance.new("TextButton")
+				unadd.Size = UDim2.fromOffset(58, 18)
+				unadd.Position = UDim2.new(1, -62, 0.5, -9)
+				unadd.BackgroundColor3 = Color3.fromRGB(150, 60, 60)
+				unadd.BorderSizePixel = 0
+				unadd.Text = "UNADD"
+				unadd.TextColor3 = Color3.new(1, 1, 1)
+				unadd.Font = Enum.Font.GothamBold
+				unadd.TextSize = 10
+				unadd.Parent = item
+				corner(unadd, 4)
+
+				unadd.MouseButton1Click:Connect(function()
+					local removed = KAWhitelist[idx]
+					table.remove(KAWhitelist, idx)
+					rebuildAddedList()
+					if removed then
+						Status.set("KA whitelist: removed " .. tostring(removed))
+					end
+				end)
+			end
+		end
 
 		local function refreshPicks()
 			for _, c in ipairs(res:GetChildren()) do
@@ -2160,19 +2229,12 @@ do -- Combat
 				corner(pb, 4)
 				pb.MouseButton1Click:Connect(function()
 					box.Text = p.Name
-					res.Visible = false
+					Status.set("Selected " .. p.Name .. " - tap ADD")
 				end)
 			end
 		end
 
 		box:GetPropertyChangedSignal("Text"):Connect(refreshPicks)
-		box.FocusLost:Connect(function()
-			task.delay(0.3, function()
-				local focused = false
-				pcall(function() focused = box:IsFocused() end)
-				if not focused then res.Visible = false end
-			end)
-		end)
 
 		add.MouseButton1Click:Connect(function()
 			local n = box.Text:gsub("^%s+", ""):gsub("%s+$", "")
@@ -2188,16 +2250,19 @@ do -- Combat
 				KAWhitelist[#KAWhitelist + 1] = n
 				box.Text = ""
 				res.Visible = false
+				rebuildAddedList()
 				Status.set("KA whitelist: added " .. n .. " (" .. #KAWhitelist .. " total)")
 			end
 		end)
+
 		clr.MouseButton1Click:Connect(function()
 			local n = #KAWhitelist
 			KAWhitelist = {}
+			rebuildAddedList()
 			Status.set("KA whitelist cleared (" .. n .. " removed)")
 		end)
 	end
-	note("Whitelist = names the aura will NEVER attack. v3.9: type the first 1-3 letters and matching players appear instantly - tap a name then ADD. Not saved to config.", 44)
+	note("Search results stay open when closing keyboard. Tap a player then ADD to show them in Added Whitelist, or tap UNADD next to any name to remove them.", 48)
 
 	group("Infinite Stats")
 	toggle("InfStamina", "Infinite Stamina")
@@ -2480,7 +2545,7 @@ end)
 showTab("Main")
 loadCfg(true)
 Status.set("v" .. VERSION .. " ready - tap DL to open")
-print(("[DinoHub v%s] loaded | KA max 70 | ESP max 5000 | sliders=on | whitelist search=instant | moverestore=active | firesignal=%s fireprompt=%s gethui=%s writefile=%s VIM=%s | no hooks installed"):format(
+print(("[DinoHub v%s] loaded | KA max 70 | ESP max 5000 | sliders=on | whitelist=persistent search + list + unadd | firesignal=%s fireprompt=%s gethui=%s writefile=%s VIM=%s | no hooks installed"):format(
 	VERSION,
 	tostring(typeof(firesignal) == "function"),
 	tostring(typeof(fireproximityprompt) == "function"),
