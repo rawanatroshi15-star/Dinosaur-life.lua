@@ -1,18 +1,16 @@
 --[[=========================================================
-  DinoLife Hub v4.5 | Dinosaur Life | place 75541741887441
+  DinoLife Hub v4.6 | Dinosaur Life | place 75541741887441
   COMPLETE build -> replace the whole file with this.
 
-  v4.5 Fix:
-   - Added Whitelist is a compact ScrollingFrame (~5 rows tall)
-     right under search so it never stretches the whole Combat tab.
-   - AntiGrab stays active even while KillAura is running,
-     without being silenced by attackerUntil or conflicting Cancel calls.
-   - Remote-first AntiGrab triggered cleanly on SpecialAttack,
-     Latch, or Ragdoll events without spam clicks or click audio.
-   - Keeps mouse cursor hidden and preserves mobile UI.
+  v4.6 Fix:
+   - Multi-target KillAura: hits up to 5 targets in range per tick
+     instead of getting stuck on a single nearest target.
+   - Lower KA delay supported (down to 0.05s) with fast M1 spread
+     and focused Special on closest target to prevent crowd lag.
+   - Keeps 5-row Added Whitelist (~138px) and active AntiGrab.
 =========================================================]]
 
-local VERSION = "4.5"
+local VERSION = "4.6"
 
 local Players = game:GetService("Players")
 local RS = game:GetService("RunService")
@@ -43,7 +41,7 @@ local DEFAULTS = {
 	EatDrinkBelow = 40, StopFood = 90, StopWater = 90, RestBelow = 25, StopRest = 95,
 	AutoQuest = false,
 	AutoPickup = false, PickMeat = true, PickEggs = false, PickupRange = 10,
-	KillAura = false, KAMode = 3, KASound = true, KAButton = false, KARange = 12, KARate = 0.7,
+	KillAura = false, KAMode = 3, KASound = true, KAButton = false, KARange = 12, KARate = 0.2,
 	KAFriends = true, KAPlayersOnly = false, KAUseWhitelist = false, KAFace = false,
 	AntiGrab = false,
 	InfStamina = false, InfOxygen = false, InfFood = false, InfWater = false,
@@ -67,6 +65,7 @@ local setters = {}
 
 local KA_MODES = { "M1", "Special", "M1+Special" }
 local KAWhitelist = {}
+local KA_MAX_TARGETS = 5
 
 local LEGIT_SPEED = 32
 
@@ -364,7 +363,7 @@ local function livingEntry(c, me, out, seen)
 end
 
 local function livingScan()
-	if os.clock() - liveCache.t < 0.3 then return liveCache.list end
+	if os.clock() - liveCache.t < 0.2 then return liveCache.list end
 	local out, seen = {}, {}
 	local me = myModel()
 	for _, p in ipairs(Players:GetPlayers()) do
@@ -545,10 +544,10 @@ local function grabState()
 	return false, nil
 end
 
----------------- kill aura ----------------
-local KA = { bone = "Capsule_Tail 6", lastMsg = "", lastMsgT = -100, btn = nil }
+---------------- kill aura (multi-target + fast) ----------------
+local KA = { bone = "Capsule_Tail 6", lastMsg = "", lastMsgT = -100, btn = nil, lastSound = 0 }
 local function kaStatus(msg)
-	if os.clock() - KA.lastMsgT > 2.5 or KA.lastMsg ~= msg then
+	if os.clock() - KA.lastMsgT > 1.8 or KA.lastMsg ~= msg then
 		KA.lastMsg, KA.lastMsgT = msg, os.clock()
 		Status.set(msg)
 	end
@@ -599,8 +598,8 @@ local function whitelisted(entry)
 	return false
 end
 
-local function nearestKA(root, range)
-	local best, bestD, skippedWhite = nil, nil, 0
+local function targetsInRange(root, range, maxCount)
+	local list, skippedWhite = {}, 0
 	for _, e in ipairs(livingScan()) do
 		local ok = e.isPlayer or not Cfg.KAPlayersOnly
 		if ok and not (Cfg.KAFriends and e.isPlayer and isFriend(e.name)) then
@@ -608,14 +607,23 @@ local function nearestKA(root, range)
 				skippedWhite = skippedWhite + 1
 			else
 				local d = (e.root.Position - root.Position).Magnitude
-				if d <= range and (not bestD or d < bestD) then best, bestD = e, d end
+				if d <= range then
+					list[#list + 1] = { entry = e, dist = d }
+				end
 			end
 		end
 	end
-	return best, bestD, skippedWhite
+	table.sort(list, function(a, b) return a.dist < b.dist end)
+	local picked = {}
+	for i = 1, math.min(#list, maxCount) do
+		picked[#picked + 1] = list[i]
+	end
+	return picked, skippedWhite, #list
 end
 
 local function attackSound(kind)
+	if os.clock() - KA.lastSound < 0.25 then return end
+	KA.lastSound = os.clock()
 	local m = myModel()
 	if not m then return end
 	local head = m:FindFirstChild("Head") or rootOf(m)
@@ -666,8 +674,8 @@ local function killAuraTick()
 	local root = rootOf(myModel())
 	if not root then kaStatus("KA: no character") return end
 	local range = math.min(Cfg.KARange, 70)
-	local best, bestD, skippedWhite = nearestKA(root, range)
-	if not best then
+	local picked, skippedWhite, totalInRange = targetsInRange(root, range, KA_MAX_TARGETS)
+	if #picked == 0 then
 		if skippedWhite > 0 then
 			kaStatus("KA: skipped " .. skippedWhite .. " whitelisted nearby")
 		else
@@ -675,40 +683,44 @@ local function killAuraTick()
 		end
 		return
 	end
-	if Cfg.KAFace then pcall(faceTarget, best.root.Position) end
+
+	local primary = picked[1].entry
+	if Cfg.KAFace then pcall(faceTarget, primary.root.Position) end
 
 	local mode = Cfg.KAMode or 3
 	local fired = 0
+	local main = findRemote(REM_ATTACK_MAIN)
+	local sp = findRemote(REM_ATTACK_SPECIAL)
 
 	if mode == 1 or mode == 3 then
 		if Cfg.KAButton then
 			local b = findAttackButton()
 			if not b then kaStatus("KA: NormalAttackButton not found (mobile layout only)") return end
-			if not vimClick(b, false) then pressSignals(b) end
+			if not vimClick(b, true) then pressSignals(b) end
 			fired = fired + 1
 		else
-			local main = findRemote(REM_ATTACK_MAIN)
 			if not main or not main.Parent then kaStatus("KA: AttackHandlerRemoteEvent missing") return end
 			if Cfg.KASound then attackSound("AttackSound") end
-			if pcall(main.FireServer, main, best.hum) then fired = fired + 1 end
-			if Cfg.KASound then hitEffect(best.root.Position) end
+			for _, item in ipairs(picked) do
+				local tgt = item.entry
+				if pcall(main.FireServer, main, tgt.hum) then
+					fired = fired + 1
+				end
+				if Cfg.KASound then hitEffect(tgt.root.Position) end
+			end
 		end
 	end
 
 	if mode == 2 or mode == 3 then
-		local sp = findRemote(REM_ATTACK_SPECIAL)
 		if sp and sp.Parent then
-			local bone = boneOf(best.model, root)
+			local bone = boneOf(primary.model, root)
 			if Cfg.KASound then attackSound("SpecialAttackSound") end
-			if pcall(sp.FireServer, sp, best.hum, bone) then
+			if pcall(sp.FireServer, sp, primary.hum, bone) then
 				fired = fired + 1
-				AG.attackerUntil = os.clock() + 1.0
-				MoveFix.untilT = os.clock() + 1.5
+				AG.attackerUntil = os.clock() + 0.8
+				MoveFix.untilT = os.clock() + 1.2
 				restoreMovement(false)
-				task.delay(0.1, function()
-					if alive then restoreMovement(true) end
-				end)
-				task.delay(0.5, function()
+				task.delay(0.15, function()
 					local stillGrabbed = select(1, grabState())
 					if alive and not stillGrabbed then
 						restoreMovement(true)
@@ -719,7 +731,8 @@ local function killAuraTick()
 		end
 	end
 
-	kaStatus("KA: " .. best.name .. " (" .. math.floor(bestD) .. "m) mode=" .. KA_MODES[mode] .. " fired=" .. fired)
+	kaStatus(("KA: %d/%d hit (near %s %.0fm) mode=%s fired=%d"):format(
+		#picked, totalInRange, primary.name, primary.dist, KA_MODES[mode], fired))
 end
 
 ---------------- anti grab (REMOTE-FIRST / ACTIVE WITH KILL AURA) ----------------
@@ -2240,7 +2253,7 @@ end
 do -- Combat
 	PAGE = pages.Combat
 	group("Kill Aura")
-	note("Remote mode copies your own recorded attack (sound, AttackHandler, hit effect). Range goes up to 70 but the server checks the target is inside your REAL hitbox, so faraway targets may not take damage. Button mode presses the game's own attack button instead. Not verified.", 96)
+	note("v4.6: Multi-target up to 5 nearby targets per tick with lower delay down to 0.05s. Server hitbox rules still apply to distant targets.", 56)
 	toggle("KillAura", "Kill Aura")
 	toggle("KAButton", "Use game's attack BUTTON (mobile)")
 	toggle("KASound", "Mimic game effects (sound/hit)")
@@ -2248,8 +2261,8 @@ do -- Combat
 	toggle("KAFriends", "Skip friends")
 	toggle("KAPlayersOnly", "Players only")
 	stepper("KARange", "KA range (max 70)", 4, 70, 1)
-	stepper("KARate", "KA delay (s)", 0.3, 2, 0.05)
-	note("v4.5: after your Special Attack the game locks your movement for 3-4s - the hub clears that lock instantly and restores WalkSpeed/JumpPower.", 44)
+	stepper("KARate", "KA delay (s)", 0.05, 2, 0.05)
+	note("Lower delay (0.05s - 0.25s) with M1 or M1+Special hits crowds faster; raise it slightly if your device or ping stutters.", 44)
 
 	group("Attack Mode")
 	local modeBtn
@@ -2266,7 +2279,7 @@ do -- Combat
 		refreshMode()
 	end
 	refreshMode()
-	note("M1 = normal attack only. Special = pounce only (pins target, sends Cancel after 0.5s if not grabbed). M1+Special = both in one tick.", 44)
+	note("M1 = normal attack on up to 5 targets. Special = pounce on closest target. M1+Special = fast M1 spread + Special on closest.", 44)
 
 	group("Kill Aura Whitelist")
 	toggle("KAUseWhitelist", "Enable whitelist (skip these)")
@@ -2508,7 +2521,7 @@ do -- Combat
 		AG.ringSizeHist = {}
 		if on then hideMouseCursor() end
 	end)
-	note("v4.5: fires escape/cancel remotes on SpecialAttack/Latch/Ragdoll even while KillAura is active, with zero click spam and hidden cursor.", 56)
+	note("v4.6: fires escape/cancel remotes on SpecialAttack/Latch/Ragdoll even while KillAura is active, with zero click spam and hidden cursor.", 56)
 end
 
 do -- Visuals
@@ -2734,7 +2747,7 @@ task.spawn(function()
 			local ok, e = pcall(killAuraTick)
 			if not ok then Status.set("KA error: " .. tostring(e)) end
 		end
-		task.wait(math.max(0.2, Cfg.KARate))
+		task.wait(math.max(0.05, Cfg.KARate))
 	end
 end)
 
