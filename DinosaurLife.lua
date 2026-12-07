@@ -3,11 +3,11 @@
   COMPLETE build -> replace the whole file with this.
 
   v4.5 Fix:
+   - Added Whitelist is a compact ScrollingFrame (~5 rows tall)
+     right under search so it never stretches the whole Combat tab.
    - Remote-first AntiGrab triggered cleanly on SpecialAttack,
      Latch, or Ragdoll events without spam clicks or click audio.
    - Keeps mouse cursor hidden and preserves mobile UI.
-   - Restores movement, clears external welds/locks, and
-     sends escape/cancel remotes smoothly.
 =========================================================]]
 
 local VERSION = "4.5"
@@ -2326,16 +2326,29 @@ do -- Combat
 		addedHdr.TextXAlignment = Enum.TextXAlignment.Left
 		addedHdr.Parent = CG
 
-		local addedList = Instance.new("Frame")
-		addedList.Size = UDim2.new(1, 0, 0, 0)
-		addedList.AutomaticSize = Enum.AutomaticSize.Y
-		addedList.BackgroundColor3 = Color3.fromRGB(22, 22, 30)
+		local addedList = Instance.new("ScrollingFrame")
+		addedList.Size = UDim2.new(1, 0, 0, 138)
+		addedList.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
 		addedList.BorderSizePixel = 0
+		addedList.ScrollBarThickness = 4
+		addedList.ScrollBarImageColor3 = ACC
+		addedList.CanvasSize = UDim2.new(0, 0, 0, 0)
+		addedList.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		addedList.ScrollingDirection = Enum.ScrollingDirection.Y
+		addedList.Active = true
 		addedList.Visible = false
 		addedList.Parent = CG
 		corner(addedList, 5)
+
+		local alPad = Instance.new("UIPadding")
+		alPad.PaddingTop = UDim.new(0, 3)
+		alPad.PaddingBottom = UDim.new(0, 3)
+		alPad.PaddingLeft = UDim.new(0, 3)
+		alPad.PaddingRight = UDim.new(0, 6)
+		alPad.Parent = addedList
+
 		local al = Instance.new("UIListLayout")
-		al.Padding = UDim.new(0, 2)
+		al.Padding = UDim.new(0, 3)
 		al.SortOrder = Enum.SortOrder.LayoutOrder
 		al.Parent = addedList
 
@@ -2347,7 +2360,7 @@ do -- Combat
 			addedList.Visible = #KAWhitelist > 0
 			for idx, name in ipairs(KAWhitelist) do
 				local item = Instance.new("Frame")
-				item.Size = UDim2.new(1, -4, 0, 24)
+				item.Size = UDim2.new(1, 0, 0, 24)
 				item.BackgroundColor3 = ROWC
 				item.BorderSizePixel = 0
 				item.Parent = addedList
