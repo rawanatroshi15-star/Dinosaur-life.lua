@@ -5,6 +5,8 @@
   v4.5 Fix:
    - Added Whitelist is a compact ScrollingFrame (~5 rows tall)
      right under search so it never stretches the whole Combat tab.
+   - AntiGrab stays active even while KillAura is running,
+     without being silenced by attackerUntil or conflicting Cancel calls.
    - Remote-first AntiGrab triggered cleanly on SpecialAttack,
      Latch, or Ragdoll events without spam clicks or click audio.
    - Keeps mouse cursor hidden and preserves mobile UI.
@@ -523,6 +525,26 @@ local function promptMatching(kind, rootPos)
 	return best
 end
 
+---------------- grab state helper (shared) ----------------
+local function grabState()
+	local m = myModel()
+	if m then
+		if m:GetAttribute("IsWeldedToPlayer") == true then
+			return true, tostring(m:GetAttribute("NetworkOwnerPlayerName") or "welded")
+		end
+		if m:GetAttribute("MovementDisabled") == true and (AG.ragdoll or os.clock() < AG.latchedUntil) then
+			return true, tostring(AG.latchedWho or "latched")
+		end
+	end
+	if os.clock() < AG.latchedUntil then
+		return true, tostring(AG.latchedWho or "latched")
+	end
+	if AG.ragdoll then
+		return true, tostring(AG.latchedWho or "pounced")
+	end
+	return false, nil
+end
+
 ---------------- kill aura ----------------
 local KA = { bone = "Capsule_Tail 6", lastMsg = "", lastMsgT = -100, btn = nil }
 local function kaStatus(msg)
@@ -680,13 +702,18 @@ local function killAuraTick()
 			if Cfg.KASound then attackSound("SpecialAttackSound") end
 			if pcall(sp.FireServer, sp, best.hum, bone) then
 				fired = fired + 1
-				AG.attackerUntil = os.clock() + 2.5
-				MoveFix.untilT = os.clock() + 2.5
+				AG.attackerUntil = os.clock() + 1.0
+				MoveFix.untilT = os.clock() + 1.5
 				restoreMovement(false)
-				task.delay(0.1, function() restoreMovement(true) end)
+				task.delay(0.1, function()
+					if alive then restoreMovement(true) end
+				end)
 				task.delay(0.5, function()
-					restoreMovement(true)
-					pcall(sp.FireServer, sp, "Cancel")
+					local stillGrabbed = select(1, grabState())
+					if alive and not stillGrabbed then
+						restoreMovement(true)
+						pcall(sp.FireServer, sp, "Cancel")
+					end
 				end)
 			end
 		end
@@ -695,7 +722,7 @@ local function killAuraTick()
 	kaStatus("KA: " .. best.name .. " (" .. math.floor(bestD) .. "m) mode=" .. KA_MODES[mode] .. " fired=" .. fired)
 end
 
----------------- anti grab (REMOTE-FIRST / NO CLICKS / NO VIM) ----------------
+---------------- anti grab (REMOTE-FIRST / ACTIVE WITH KILL AURA) ----------------
 local ESCAPE_REMOTES = {
 	"SpecialAttackRemoteEvent_PounceAttack",
 	"AskServerToStartOrStopCarryingRemoteEvent",
@@ -726,7 +753,7 @@ end
 
 local function triggerEscapeRemotes(reason)
 	local now = os.clock()
-	if now - AG.lastTap < 0.35 then return false end
+	if now - AG.lastTap < 0.25 then return false end
 	AG.lastTap = now
 	AG.presses = AG.presses + 1
 
@@ -782,32 +809,13 @@ local function isPayloadForMe(payload)
 	return false
 end
 
-local function grabState()
-	local m = myModel()
-	if m then
-		if m:GetAttribute("IsWeldedToPlayer") == true then
-			return true, tostring(m:GetAttribute("NetworkOwnerPlayerName") or "welded")
-		end
-		if m:GetAttribute("MovementDisabled") == true and (AG.ragdoll or os.clock() < AG.latchedUntil) then
-			return true, tostring(AG.latchedWho or "latched")
-		end
-	end
-	if os.clock() < AG.latchedUntil then
-		return true, tostring(AG.latchedWho or "latched")
-	end
-	if AG.ragdoll then
-		return true, tostring(AG.latchedWho or "pounced")
-	end
-	return false, nil
-end
-
 task.spawn(function()
 	for _ = 1, 20 do
 		if not alive then return end
 		local latchEv = findRemote("LatchedPlayersNotifyRemoteEvent")
 		if latchEv and latchEv:IsA("RemoteEvent") then
 			track(latchEv.OnClientEvent:Connect(function(payload)
-				if not Cfg.AntiGrab or os.clock() < AG.attackerUntil then return end
+				if not Cfg.AntiGrab then return end
 				if isPayloadForMe(payload) or type(payload) == "table" then
 					AG.latchedUntil = os.clock() + 3.0
 					AG.latchedWho = type(payload) == "table" and tostring(payload.Attacker or payload.Source or "latch") or tostring(payload or "latch")
@@ -823,7 +831,7 @@ task.spawn(function()
 		local ragEv = findRemote("TriggerRagdollRemoteEvent")
 		if ragEv and ragEv:IsA("RemoteEvent") then
 			track(ragEv.OnClientEvent:Connect(function(state, ...)
-				if not Cfg.AntiGrab or os.clock() < AG.attackerUntil then return end
+				if not Cfg.AntiGrab then return end
 				AG.ragdoll = (state == true)
 				if state == true then
 					AG.latchedUntil = math.max(AG.latchedUntil, os.clock() + 3.0)
@@ -838,7 +846,7 @@ task.spawn(function()
 		local spEv = findRemote(REM_ATTACK_SPECIAL)
 		if spEv and spEv:IsA("RemoteEvent") then
 			track(spEv.OnClientEvent:Connect(function(action, targetOrSource, ...)
-				if not Cfg.AntiGrab or os.clock() < AG.attackerUntil then return end
+				if not Cfg.AntiGrab then return end
 				local act = tostring(action or ""):lower()
 				local m = myModel()
 				local hitsMe = (targetOrSource == m) or (targetOrSource == LP) or (targetOrSource == LP.Name)
@@ -860,7 +868,6 @@ task.spawn(function()
 end)
 
 local function antiGrabTick()
-	if os.clock() < AG.attackerUntil then return end
 	hideMouseCursor()
 
 	local grabbed, who = grabState()
@@ -2259,7 +2266,7 @@ do -- Combat
 		refreshMode()
 	end
 	refreshMode()
-	note("M1 = normal attack only. Special = pounce only (pins target, sends Cancel after 0.5s). M1+Special = both in one tick.", 44)
+	note("M1 = normal attack only. Special = pounce only (pins target, sends Cancel after 0.5s if not grabbed). M1+Special = both in one tick.", 44)
 
 	group("Kill Aura Whitelist")
 	toggle("KAUseWhitelist", "Enable whitelist (skip these)")
@@ -2501,7 +2508,7 @@ do -- Combat
 		AG.ringSizeHist = {}
 		if on then hideMouseCursor() end
 	end)
-	note("v4.5: fires escape/cancel remotes on SpecialAttack/Latch/Ragdoll with zero click spam, zero click audio, and hidden cursor.", 52)
+	note("v4.5: fires escape/cancel remotes on SpecialAttack/Latch/Ragdoll even while KillAura is active, with zero click spam and hidden cursor.", 56)
 end
 
 do -- Visuals
